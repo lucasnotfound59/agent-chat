@@ -46,4 +46,18 @@ describe('ChatHeader', () => {
     rerender(<ChatHeader conversation={group} memberNames={[]} stopped={false} {...actions} />);
     expect(screen.queryByRole('button', { name: '会话设置' })).toBeNull();
   });
+
+  it('opens history only for a selected conversation with a handler', () => {
+    const onHistory = vi.fn();
+    const actions = { onTogglePause: vi.fn(), onStop: vi.fn(), onResume: vi.fn() };
+    const { rerender } = render(<ChatHeader conversation={null} memberNames={[]} stopped={false} onHistory={onHistory} {...actions} />);
+    expect(screen.queryByRole('button', { name: '调用记录' })).toBeNull();
+    rerender(<ChatHeader conversation={group} memberNames={[]} stopped={false} onHistory={onHistory} {...actions} />);
+    fireEvent.click(screen.getByRole('button', { name: '调用记录' }));
+    expect(onHistory).toHaveBeenCalledOnce();
+    rerender(<ChatHeader conversation={{ ...group, kind: 'dm' }} memberNames={[]} stopped={false} onHistory={onHistory} {...actions} />);
+    expect(screen.getByRole('button', { name: '调用记录' })).toBeTruthy();
+    rerender(<ChatHeader conversation={group} memberNames={[]} stopped={false} {...actions} />);
+    expect(screen.queryByRole('button', { name: '调用记录' })).toBeNull();
+  });
 });

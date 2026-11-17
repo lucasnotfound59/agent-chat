@@ -158,6 +158,30 @@ export function useChat(token: string) {
     }
   }, [api, handled, reachable]);
 
+  const loadInvocations = useCallback(async (id: string, signal?: AbortSignal) => {
+    try {
+      const history = await api.invocations(id, signal);
+      signal?.throwIfAborted();
+      reachable();
+      return history;
+    } catch (e) {
+      // Closing history aborts a read; authentication failures remain terminal.
+      if (e instanceof UnauthorizedError || !signal?.aborted) handled(e);
+      throw e;
+    }
+  }, [api, handled, reachable]);
+
+  const retryInvocation = useCallback(async (id: string) => {
+    try {
+      const result = await api.retryInvocation(id);
+      reachable();
+      return result;
+    } catch (e) {
+      handled(e);
+      throw e;
+    }
+  }, [api, handled, reachable]);
+
   const createGroup = useCallback(async (title: string, memberIds: string[]) => {
     try {
       const conversation = await api.createGroup(title, memberIds);
@@ -210,6 +234,8 @@ export function useChat(token: string) {
     resync,
     send,
     updateSettings,
+    loadInvocations,
+    retryInvocation,
     createGroup,
     togglePause,
     stop: () => setStopped(true),

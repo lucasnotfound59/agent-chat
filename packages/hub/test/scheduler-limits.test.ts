@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { AdapterError, FakeAdapter } from '@agent-chat/adapters';
 import type { InvokeRequest, InvokeResult } from '@agent-chat/adapters';
 import { setup } from './helpers';
-import type { TriageLogEntry } from '../src/scheduler';
+import { Scheduler, type TriageLogEntry } from '../src/scheduler';
+import { Store } from '../src/store';
 import { AgentTriage, type Triage } from '../src/triage';
 
 beforeEach(() => vi.useFakeTimers());
@@ -292,6 +293,119 @@ describe('global stop', () => {
 });
 
 describe('errors', () => {
+  it.each([null, 'replied', 'silent', 'interrupted'] as const)('refuses retrying a %s invocation', async (outcome) => {
+    const t = setup();
+    const id = t.store.startInvocation(t.dm.id, t.a.id, 'round');
+    if (outcome) t.store.finishInvocation(id, outcome);
+    expect(t.scheduler.retryRefusal(id)).toBe('not_failed');
+    expect(await t.scheduler.retryInvocation(id)).toBe(false);
+    expect(t.fa.calls).toHaveLength(0);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(1);
+  });
+
+  it('rejects a repeated source even after its fast retry has completed', async () => {
+    const t = setup();
+    const id = t.store.startInvocation(t.dm.id, t.a.id, 'round');
+    t.store.finishInvocation(id, 'timeout');
+    expect(await t.scheduler.retryInvocation(id)).toBe(true);
+    expect(t.store.listRecentInvocations(t.dm.id)[0].outcome).toBe('replied');
+    expect(t.scheduler.retryRefusal(id)).toBe('superseded');
+    expect(await t.scheduler.retryInvocation(id)).toBe(false);
+    expect(t.fa.calls).toHaveLength(1);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(2);
+    await t.settle();
+  });
+
+  it('reserves a retry before a simultaneous request can start a second call', async () => {
+    const t = setup();
+    const id = t.store.startInvocation(t.dm.id, t.a.id, 'round');
+    t.store.finishInvocation(id, 'error');
+    t.fa.handler = hang;
+    const first = t.scheduler.retryInvocation(id);
+    expect(await t.scheduler.retryInvocation(id)).toBe(false);
+    expect(t.fa.calls).toHaveLength(1);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(2);
+    t.scheduler.abortConversation(t.dm.id);
+    expect(await first).toBe(true);
+    expect(t.scheduler.retryRefusal(id)).toBe('superseded');
+    expect(t.store.listRecentInvocations(t.dm.id)[0].outcome).toBe('interrupted');
+  });
+
+  it('allows retrying the failed retry row while its source stays superseded', async () => {
+    const t = setup();
+    const id = t.store.startInvocation(t.dm.id, t.a.id, 'round');
+    t.store.finishInvocation(id, 'error');
+    t.fa.handler = async () => { throw new AdapterError('timeout', 'no response'); };
+    expect(await t.scheduler.retryInvocation(id)).toBe(true);
+    const child = t.store.listRecentInvocations(t.dm.id)[0];
+    expect(child).toMatchObject({ reason: 'retry', outcome: 'timeout' });
+    expect(t.scheduler.retryRefusal(id)).toBe('superseded');
+    expect(t.scheduler.retryRefusal(child.id)).toBeNull();
+    t.fa.handler = async () => ({ kind: 'reply', body: 'recovered', harnessSessionId: 's' });
+    expect(await t.scheduler.retryInvocation(child.id)).toBe(true);
+    expect(t.fa.calls).toHaveLength(2);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(3);
+    await t.settle();
+  });
+
+  it('preserves supersession across a fresh store and scheduler', async () => {
+    const t = setup();
+    const path = join(t.dataDir, 'history.sqlite');
+    const persisted = new Store(path);
+    const agent = persisted.createMember({ kind: 'agent', name: 'A', adapter: t.fa.name });
+    const conversation = persisted.createConversation({ kind: 'dm', title: 'A', memberIds: [agent.id] });
+    const original = persisted.startInvocation(conversation.id, agent.id, 'round');
+    persisted.finishInvocation(original, 'error');
+    const child = persisted.startInvocation(conversation.id, agent.id, 'retry');
+    persisted.finishInvocation(child, 'error');
+    persisted.startInvocation(conversation.id, agent.id, 'triage');
+    const reopened = new Store(path);
+    const scheduler = new Scheduler({
+      store: reopened, adapters: new Map([[t.fa.name, t.fa]]), triage: () => null,
+      emit: () => {}, dataDir: t.dataDir, isAvailable: () => true,
+    });
+
+    expect(scheduler.retryRefusal(original, { notifyCap: false })).toBe('superseded');
+    expect(await scheduler.retryInvocation(original)).toBe(false);
+    expect(scheduler.retryRefusal(child, { notifyCap: false })).toBeNull();
+    expect(t.fa.calls).toHaveLength(0);
+  });
+
+  it('lets a debounced normal round handle new input instead of retrying it twice', async () => {
+    const t = setup({ settings: { debounceMs: 3000, maxAgentRounds: 0 } });
+    const original = t.store.startInvocation(t.group.id, t.a.id, 'round');
+    t.store.finishInvocation(original, 'timeout');
+    t.say(t.group.id, '@A new question', [t.a.id]);
+
+    expect(t.scheduler.retryRefusal(original, { notifyCap: false })).toBe('pending');
+    expect(await t.scheduler.retryInvocation(original)).toBe(false);
+    expect(t.store.listInvocations(t.group.id)).toHaveLength(1);
+    expect(t.fa.calls).toHaveLength(0);
+    await t.settle();
+    expect(t.fa.calls).toHaveLength(1);
+    expect(t.fa.calls[0].newMessages.map((m) => m.body)).toEqual(['@A new question']);
+    expect(t.scheduler.retryRefusal(original)).toBe('superseded');
+  });
+
+  it('keeps history eligibility reads free of state creation and cap notices', async () => {
+    const t = setup();
+    const original = t.store.startInvocation(t.dm.id, t.a.id, 'round');
+    t.store.finishInvocation(original, 'timeout');
+    t.store.updateSettings(t.dm.id, { dailyInvocationCap: 1 });
+    expect(t.scheduler.retryRefusal(original, { notifyCap: false })).toBe('capped');
+    expect(t.scheduler.retryRefusal(original, { notifyCap: false })).toBe('capped');
+    expect(t.store.listMessages(t.dm.id)).toEqual([]);
+    expect(t.events).toEqual([]);
+
+    // No prior scheduler state means kick takes the current cursor and must not replay stored history.
+    t.store.updateSettings(t.dm.id, { dailyInvocationCap: 10 });
+    t.store.addMessage({ conversationId: t.dm.id, senderId: t.human.id, body: 'stored history' });
+    t.scheduler.kick(t.dm.id);
+    await t.settle();
+    expect(t.fa.calls).toHaveLength(0);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(1);
+  });
+
   it('refuses retries at the daily cap and allows them after the cap is raised', async () => {
     const t = setup();
     t.store.updateSettings(t.dm.id, { dailyInvocationCap: 1 });
@@ -316,7 +430,7 @@ describe('errors', () => {
     await t.settle();
     expect(t.fa.calls).toHaveLength(2);
     expect(t.store.listInvocations(t.dm.id)).toHaveLength(2);
-    expect(t.scheduler.retryRefusal(invocationId)).toBe('capped');
+    expect(t.scheduler.retryRefusal(invocationId)).toBe('superseded');
   });
 
   it('refuses retries while the agent is unavailable and allows them after recovery', async () => {

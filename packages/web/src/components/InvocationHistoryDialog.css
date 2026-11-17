@@ -1,0 +1,55 @@
+.dialog-backdrop.invocation-history-backdrop { z-index: 20; padding: 16px; }
+
+.dialog.invocation-history {
+  --history-secondary: #6b6b70;
+  --history-error: #b42318;
+  width: min(100%, 680px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  gap: 16px;
+  border: 1px solid var(--line);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
+  outline: none;
+}
+
+.invocation-history-heading,
+.invocation-history-toolbar,
+.invocation-history-row-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.invocation-history-heading > div,
+.invocation-history-toolbar > div { min-width: 0; }
+.invocation-history-heading p { margin: 6px 0 0; color: var(--history-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.invocation-history-toolbar p { margin: 0; line-height: 1.6; }
+.invocation-history .invocation-history-usage { font-size: 13px; color: var(--history-secondary); }
+.invocation-history button { flex: none; min-height: 36px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); background: var(--panel); }
+.invocation-history button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.invocation-history button:disabled { opacity: 0.55; cursor: default; }
+.invocation-history-help { color: var(--history-secondary); font-size: 12px; line-height: 1.6; }
+.invocation-history-help p { margin: 0; }
+.invocation-history-error,
+.invocation-history-feedback { margin: 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.invocation-history-error { color: var(--history-error); }
+.invocation-history-feedback { color: var(--text); }
+.invocation-history-empty { padding: 24px 0; margin: 0; color: var(--history-secondary); text-align: center; }
+.invocation-history-list { list-style: none; margin: 0; padding: 0; }
+.invocation-history-list li { border-top: 1px solid var(--line); padding: 14px 0; }
+.invocation-history-list li:last-child { padding-bottom: 0; }
+.invocation-history-row-heading strong { min-width: 0; overflow-wrap: anywhere; }
+.invocation-history-outcome { flex: none; color: var(--history-secondary); font-size: 12px; line-height: 1.6; }
+.invocation-history-outcome-failed { color: var(--history-error); }
+.invocation-history-list dl { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 8px 0 0; font-size: 12px; line-height: 1.6; }
+.invocation-history-list dl > div { display: flex; gap: 8px; min-width: 0; }
+.invocation-history-list dt { flex: none; color: var(--history-secondary); }
+.invocation-history-list dd { margin: 0; overflow-wrap: anywhere; }
+.invocation-history-retry { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.invocation-history-retry p { margin: 0; color: var(--history-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+
+@media (prefers-color-scheme: dark) {
+  .dialog.invocation-history { --history-secondary: #a6a6ad; --history-error: #ff8f86; }
+}
+
+@media (max-width: 480px) {
+  .dialog-backdrop.invocation-history-backdrop { padding: 12px; }
+  .dialog.invocation-history { max-height: calc(100dvh - 24px); padding: 16px; }
+  .invocation-history-list dl { flex-direction: column; gap: 4px; }
+  .invocation-history-retry { align-items: flex-start; }
+}

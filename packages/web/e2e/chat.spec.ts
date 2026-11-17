@@ -254,3 +254,59 @@ test('retrying stop after a lost response keeps all agents stopped', async ({ pa
     await request.post('/api/resume', { headers: auth });
   }
 });
+
+test('invocation history shows failures, respects the cap, and safely retries after it is raised', async ({ page, request }, testInfo) => {
+  await open(page);
+  await newGroup(page, 'e2e 调用记录', ['Alpha']);
+  const state = await (await request.get('/api/state', { headers: auth })).json();
+  const group = state.conversations.find((c: { title: string }) => c.title === 'e2e 调用记录');
+  const historyUrl = `/api/conversations/${group.id}/invocations`;
+  expect((await request.patch(`/api/conversations/${group.id}/settings`, {
+    headers: auth, data: { debounceMs: 0, maxAgentRounds: 0, dailyInvocationCap: 1 },
+  })).ok()).toBe(true);
+  await send(page, '@Alpha FAIL_ONCE 调用记录-1');
+  await expect(page.getByText('Alpha 出错：模拟一次失败', { exact: true })).toBeVisible();
+  const failed = await (await request.get(historyUrl, { headers: auth })).json();
+  expect(failed.items).toHaveLength(1);
+  expect(failed.items[0]).toMatchObject({ outcome: 'error', retryReason: 'capped' });
+
+  await page.getByRole('button', { name: '调用记录', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '调用记录', exact: true });
+  await expect(dialog.getByText('今日调用：1 / 1', { exact: true })).toBeVisible();
+  const retry = dialog.getByRole('button', { name: '重试 Alpha 的调用', exact: true });
+  await expect(retry).toBeDisabled();
+  expect((await request.patch(`/api/conversations/${group.id}/settings`, {
+    headers: auth, data: { dailyInvocationCap: 2 },
+  })).ok()).toBe(true);
+  // Open history polls: a changed cap makes the existing failed row eligible without reopening.
+  await expect(retry).toBeEnabled({ timeout: 8000 });
+  const retryResponse = page.waitForResponse((r) =>
+    r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/invocations/${failed.items[0].id}/retry`);
+  await retry.click();
+  expect(await (await retryResponse).json()).toEqual({ started: true });
+  await expect.poll(async () => (await (await request.get(historyUrl, { headers: auth })).json()).items[0].outcome).toBe('replied');
+  await expect(dialog.getByText('今日调用：2 / 2', { exact: true })).toBeVisible();
+  await expect(dialog.getByRole('article')).toHaveCount(2);
+  await expect(dialog.getByRole('article', { name: 'Alpha · 已回复', exact: true })).toBeVisible();
+  await expect(retry).toBeDisabled();
+
+  const repeated = await request.post(`/api/invocations/${failed.items[0].id}/retry`, { headers: auth });
+  expect(await repeated.json()).toEqual({ started: false, reason: 'superseded' });
+  const current = await (await request.get(historyUrl, { headers: auth })).json();
+  expect(current.items).toHaveLength(2);
+  expect(current.items[0]).toMatchObject({ reason: 'retry', outcome: 'replied' });
+  expect(current.dailyUsed).toBe(2);
+
+  await page.emulateMedia({ colorScheme: 'light' });
+  await dialog.screenshot({ path: testInfo.outputPath('invocation-history-light.png') });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await dialog.screenshot({ path: testInfo.outputPath('invocation-history-dark.png') });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const bounds = await dialog.boundingBox();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await dialog.screenshot({ path: testInfo.outputPath('invocation-history-narrow.png') });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText('reply from Alpha: @Alpha FAIL_ONCE 调用记录-1', { exact: true })).toBeVisible();
+});

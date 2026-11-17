@@ -23,11 +23,24 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 CREATE TABLE IF NOT EXISTS invocations (
   id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, member_id TEXT NOT NULL, reason TEXT NOT NULL,
   started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT);
+CREATE INDEX IF NOT EXISTS invocations_conv ON invocations (conversation_id);
+CREATE INDEX IF NOT EXISTS invocations_member ON invocations (conversation_id, member_id) WHERE reason != 'triage';
+CREATE INDEX IF NOT EXISTS invocations_day ON invocations (conversation_id, started_at);
 `;
 
 type Row = Record<string, any>;
 
 const toMember = (r: Row): Member => ({ id: r.id, kind: r.kind, name: r.name, bio: r.bio, adapter: r.adapter ?? null });
+
+const toInvocation = (r: Row): Invocation => ({
+  id: r.id,
+  conversationId: r.conversation_id,
+  memberId: r.member_id,
+  reason: r.reason,
+  startedAt: Number(r.started_at),
+  endedAt: r.ended_at == null ? null : Number(r.ended_at),
+  outcome: r.outcome ?? null,
+});
 
 const toMessage = (r: Row): Message => ({
   id: r.id,
@@ -267,23 +280,31 @@ export class Store {
 
   getInvocation(id: string): Invocation | null {
     const r = this.db.prepare('SELECT * FROM invocations WHERE id = ?').get(id);
-    if (!r) return null;
-    return {
-      id: r.id as string,
-      conversationId: r.conversation_id as string,
-      memberId: r.member_id as string,
-      reason: r.reason as string,
-      startedAt: Number(r.started_at),
-      endedAt: r.ended_at == null ? null : Number(r.ended_at),
-      outcome: (r.outcome as Outcome | null) ?? null,
-    };
+    return r ? toInvocation(r) : null;
   }
 
   listInvocations(conversationId: string): Invocation[] {
     return this.db
-      .prepare('SELECT id FROM invocations WHERE conversation_id = ? ORDER BY started_at, rowid')
+      .prepare('SELECT * FROM invocations WHERE conversation_id = ? ORDER BY started_at, rowid')
       .all(conversationId)
-      .map((r: Row) => this.getInvocation(r.id as string)!);
+      .map(toInvocation);
+  }
+
+  /** Newest launches first; insertion order is stable even when clocks repeat or move backwards. */
+  listRecentInvocations(conversationId: string, limit = 50): Invocation[] {
+    const bounded = Number.isFinite(limit) ? Math.min(50, Math.max(0, Math.floor(limit))) : 50;
+    return this.db
+      .prepare('SELECT * FROM invocations WHERE conversation_id = ? ORDER BY rowid DESC LIMIT ?')
+      .all(conversationId, bounded)
+      .map(toInvocation);
+  }
+
+  /** Triage does not supersede a member's conversation reply attempt. */
+  latestMemberInvocation(conversationId: string, memberId: string): Invocation | null {
+    const row = this.db
+      .prepare("SELECT * FROM invocations WHERE conversation_id = ? AND member_id = ? AND reason != 'triage' ORDER BY rowid DESC LIMIT 1")
+      .get(conversationId, memberId);
+    return row ? toInvocation(row) : null;
   }
 
   countInvocationsSince(conversationId: string, sinceMs: number): number {

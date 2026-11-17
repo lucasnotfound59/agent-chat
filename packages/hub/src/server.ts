@@ -173,6 +173,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     },
   );
 
+  app.get<{ Params: { id: string } }>('/api/conversations/:id/invocations', async (req, reply) => {
+    const conversation = store.getConversation(req.params.id);
+    if (!conversation) return reply.code(404).send({ error: 'unknown conversation' });
+    return {
+      items: store.listRecentInvocations(conversation.id).map((invocation) => ({
+        ...invocation,
+        retryReason: scheduler.retryRefusal(invocation, { notifyCap: false }),
+      })),
+      dailyUsed: scheduler.dailyUsage(conversation.id),
+      dailyCap: conversation.settings.dailyInvocationCap,
+    };
+  });
+
   app.post<{ Body: { title?: string; memberIds?: string[] } }>('/api/conversations', async (req, reply) => {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const ids = Array.isArray(req.body?.memberIds) ? req.body.memberIds.filter((id) => store.getMember(id)) : [];

@@ -1,4 +1,4 @@
-import type { Availability, Conversation, Message, Settings, StateResponse } from './types';
+import type { Availability, Conversation, InvocationHistoryResponse, Message, RetryResult, Settings, StateResponse } from './types';
 
 export class UnauthorizedError extends Error {}
 export class HubDownError extends Error {}
@@ -12,17 +12,25 @@ export class ApiError extends Error {
 }
 
 export function createApi(token: string, fetchImpl: typeof fetch = (...a) => fetch(...a)) {
-  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${token}` };
     if (body !== undefined) headers['content-type'] = 'application/json';
+    const cancelled = (error: unknown) => signal?.aborted || (error instanceof Error && error.name === 'AbortError');
+    signal?.throwIfAborted();
     let res: Response;
     try {
-      res = await fetchImpl(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    } catch {
+      res = await fetchImpl(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), ...(signal ? { signal } : {}) });
+    } catch (error) {
+      if (cancelled(error)) throw error;
       throw new HubDownError('hub 没有运行');
     }
     if (res.status === 401) throw new UnauthorizedError('访问令牌无效');
-    const data: unknown = await res.json().catch(() => null);
+    signal?.throwIfAborted();
+    const data: unknown = await res.json().catch((error: unknown) => {
+      if (cancelled(error)) throw error;
+      return null;
+    });
+    signal?.throwIfAborted();
     if (!res.ok) {
       const msg = (data as { error?: unknown } | null)?.error;
       throw new ApiError(res.status, typeof msg === 'string' ? msg : `HTTP ${res.status}`);
@@ -34,6 +42,8 @@ export function createApi(token: string, fetchImpl: typeof fetch = (...a) => fet
     state: () => call<StateResponse>('GET', '/api/state'),
     messages: (id: string, beforeSeq?: number) =>
       call<Message[]>('GET', `${conv(id)}/messages?limit=50${beforeSeq !== undefined ? `&beforeSeq=${beforeSeq}` : ''}`),
+    invocations: (id: string, signal?: AbortSignal) => call<InvocationHistoryResponse>('GET', `${conv(id)}/invocations`, undefined, signal),
+    retryInvocation: (id: string) => call<RetryResult>('POST', `/api/invocations/${encodeURIComponent(id)}/retry`),
     send: (id: string, body: string) => call<Message>('POST', `${conv(id)}/messages`, { body }),
     createGroup: (title: string, memberIds: string[]) => call<Conversation>('POST', '/api/conversations', { title, memberIds }),
     updateSettings: (id: string, patch: Partial<Settings>) => call<Conversation>('PATCH', `${conv(id)}/settings`, patch),

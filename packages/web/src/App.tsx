@@ -2,11 +2,12 @@ import { useState } from 'react';
 import { ChatHeader } from './components/ChatHeader';
 import { Composer } from './components/Composer';
 import { ConversationSettingsDialog } from './components/ConversationSettingsDialog';
+import { InvocationHistoryDialog } from './components/InvocationHistoryDialog';
 import { MessageList } from './components/MessageList';
 import { NewGroupDialog } from './components/NewGroupDialog';
 import { Sidebar } from './components/Sidebar';
 import { takeToken } from './token';
-import type { Conversation } from './types';
+import type { Conversation, InvocationHistoryResponse } from './types';
 import { useChat, type OperationStatus } from './useChat';
 import { useDrafts } from './useDrafts';
 
@@ -33,6 +34,10 @@ function Chat({ token }: { token: string }) {
   const drafts = useDrafts(chat.send);
   const [dialog, setDialog] = useState(false);
   const [settingsConversation, setSettingsConversation] = useState<Conversation | null>(null);
+  const [history, setHistory] = useState<{
+    conversation: Conversation;
+    load(signal: AbortSignal): Promise<InvocationHistoryResponse>;
+  } | null>(null);
   const { state } = chat;
   if (state.connection === 'unauthorized') return <NoToken expired />;
 
@@ -59,6 +64,9 @@ function Chat({ token }: { token: string }) {
           onStop={() => void chat.stop()}
           onResume={() => void chat.resume()}
           onSettings={() => setSettingsConversation(conv)}
+          onHistory={() => {
+            if (conv) setHistory({ conversation: conv, load: (signal) => chat.loadInvocations(conv.id, signal) });
+          }}
         />
         {(state.connection === 'hub_down' || state.connection === 'closed') && (
           <div className="banner" role="status">
@@ -120,6 +128,16 @@ function Chat({ token }: { token: string }) {
           conversation={settingsConversation}
           onSave={(patch) => chat.updateSettings(settingsConversation.id, patch)}
           onClose={() => setSettingsConversation((current) => current === settingsConversation ? null : current)}
+        />
+      )}
+      {history && (
+        <InvocationHistoryDialog
+          key={history.conversation.id}
+          conversation={history.conversation}
+          members={state.members}
+          onLoad={history.load}
+          onRetry={chat.retryInvocation}
+          onClose={() => setHistory((current) => current === history ? null : current)}
         />
       )}
     </div>

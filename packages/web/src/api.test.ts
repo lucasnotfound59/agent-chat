@@ -35,6 +35,50 @@ describe('createApi', () => {
     expect(JSON.parse(String(f.calls[0].init.body))).toEqual({ dailyInvocationCap: 0, timeoutMs: 1500 });
   });
 
+  it('loads history for the encoded conversation and forwards cancellation', async () => {
+    const history = { items: [], dailyUsed: 2, dailyCap: 5 };
+    const f = fakeFetch(200, history);
+    const controller = new AbortController();
+    await expect(createApi('tok', f.impl).invocations('c /1', controller.signal)).resolves.toEqual(history);
+    expect(f.calls[0].url).toBe('/api/conversations/c%20%2F1/invocations');
+    expect(f.calls[0].init.method).toBe('GET');
+    expect(f.calls[0].init.signal).toBe(controller.signal);
+    expect((f.calls[0].init.headers as Record<string, string>).authorization).toBe('Bearer tok');
+  });
+
+  it.each([{ started: true }, { started: false, reason: 'capped' }])('preserves retry admission results: $started', async (result) => {
+    const f = fakeFetch(200, result);
+    await expect(createApi('tok', f.impl).retryInvocation('i /1')).resolves.toEqual(result);
+    expect(f.calls[0].url).toBe('/api/invocations/i%20%2F1/retry');
+    expect(f.calls[0].init.method).toBe('POST');
+    expect(f.calls[0].init.body).toBeUndefined();
+    expect(f.calls[0].init.signal).toBeUndefined();
+  });
+
+  it('preserves a fetch cancellation instead of reporting that the hub is down', async () => {
+    const controller = new AbortController();
+    const aborted = new DOMException('dialog closed', 'AbortError');
+    const impl = (async () => { controller.abort(); throw aborted; }) as typeof fetch;
+    await expect(createApi('tok', impl).invocations('c1', controller.signal)).rejects.toBe(aborted);
+  });
+
+  it('preserves body-read cancellation instead of returning an empty success', async () => {
+    const controller = new AbortController();
+    const aborted = new DOMException('dialog closed', 'AbortError');
+    const response = new Response('{}');
+    response.json = async () => { controller.abort(); throw aborted; };
+    const impl = (async () => response) as typeof fetch;
+    await expect(createApi('tok', impl).invocations('c1', controller.signal)).rejects.toBe(aborted);
+  });
+
+  it('rejects a read cancelled immediately after its body arrives', async () => {
+    const controller = new AbortController();
+    const response = new Response('{}');
+    response.json = async () => { controller.abort(); return { items: [], dailyUsed: 0, dailyCap: 1 }; };
+    const impl = (async () => response) as typeof fetch;
+    await expect(createApi('tok', impl).invocations('c1', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
   it('maps 401, network failure and other errors', async () => {
     await expect(createApi('tok', fakeFetch(401, { error: 'unauthorized' }).impl).state()).rejects.toBeInstanceOf(UnauthorizedError);
     const down = (async () => {

@@ -5,7 +5,7 @@ import type { AgentAdapter, InvokeRequest, InvokeResult } from '@agent-chat/adap
 import { parseMentions } from './mentions';
 import type { Store } from './store';
 import type { Triage } from './triage';
-import type { Conversation, HubEvent, Member, Message } from './types';
+import type { Conversation, HubEvent, Invocation, Member, Message } from './types';
 
 const HISTORY_REPLAY = 30;
 const MAX_NEW_MESSAGES = 50;
@@ -53,7 +53,9 @@ type Execution =
   | { kind: 'silent' }
   | { kind: 'timeout' | 'error' | 'aborted'; message: string };
 
-export type RetryRefusal = 'not_found' | 'stopped' | 'ask' | 'triage' | 'paused' | 'running' | 'unavailable' | 'capped';
+export type RetryRefusal =
+  | 'not_found' | 'stopped' | 'ask' | 'triage' | 'not_failed' | 'superseded'
+  | 'paused' | 'running' | 'pending' | 'unavailable' | 'capped';
 
 export class Scheduler {
   private readonly states = new Map<string, ConvState>();
@@ -107,9 +109,9 @@ export class Scheduler {
     for (const c of this.deps.store.listConversations()) if (c.kind !== 'ask') this.kick(c.id);
   }
 
-  /** Why a retry would refuse right now. Synchronous for the route; may post the once-a-day cap notice. */
-  retryRefusal(invocationId: string): RetryRefusal | null {
-    const inv = this.deps.store.getInvocation(invocationId);
+  /** With notifyCap:false this is a pure snapshot: no scheduler state or messages are created. */
+  retryRefusal(invocation: string | Invocation, { notifyCap = true }: { notifyCap?: boolean } = {}): RetryRefusal | null {
+    const inv = typeof invocation === 'string' ? this.deps.store.getInvocation(invocation) : invocation;
     if (!inv) return 'not_found';
     if (this.stopped) return 'stopped';
     const conv = this.deps.store.getConversation(inv.conversationId);
@@ -117,11 +119,27 @@ export class Scheduler {
     if (!conv || !agent) return 'not_found';
     if (conv.kind === 'ask') return 'ask';
     if (inv.reason === 'triage') return 'triage';
+    if (inv.endedAt === null || (inv.outcome !== 'timeout' && inv.outcome !== 'error')) return 'not_failed';
+    if (this.deps.store.latestMemberInvocation(conv.id, agent.id)?.id !== inv.id) return 'superseded';
     if (conv.settings.paused) return 'paused';
-    if (this.states.get(conv.id)?.running) return 'running';
+    const st = this.states.get(conv.id);
+    if (st?.running) return 'running';
+    // Retry reads the current context but does not consume the ordinary round's queued inputs.
+    // Let that round handle them once instead of answering them again when retry ends.
+    if (st && this.deps.store.listMessagesAfter(conv.id, st.lastProcessedSeq).some((m) => m.kind === 'normal')) return 'pending';
     if (!agent.adapter || !this.deps.adapters.has(agent.adapter) || !this.deps.isAvailable(agent.adapter)) return 'unavailable';
-    if (!this.underDailyCap(conv, this.state(conv.id))) return 'capped';
+    if (this.dailyUsage(conv.id) >= conv.settings.dailyInvocationCap) {
+      if (notifyCap) this.underDailyCap(conv, st ?? this.state(conv.id));
+      return 'capped';
+    }
     return null;
+  }
+
+  /** All launches today, including triage, using the hub's local calendar day. */
+  dailyUsage(conversationId: string): number {
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    return this.deps.store.countInvocationsSince(conversationId, dayStart.getTime());
   }
 
   async retryInvocation(invocationId: string): Promise<boolean> {

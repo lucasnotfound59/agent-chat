@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { TOKEN_KEY } from './token';
+import type { InvocationHistoryResponse } from './types';
 
 afterEach(() => window.localStorage.removeItem(TOKEN_KEY));
 
@@ -84,6 +85,11 @@ describe('conversation controls and drafts', () => {
   const dm = { id: 'c-dm', kind: 'dm', title: 'bot', settings, memberIds: ['h1', 'a1'], createdAt: 1, lastMessage: null };
   const group = { id: 'c-group', kind: 'group', title: 'team', settings, memberIds: ['h1', 'a1'], createdAt: 2, lastMessage: null };
   const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+  const invocation = {
+    id: 'i /dm', conversationId: 'c-dm', memberId: 'a1', reason: 'dm',
+    startedAt: 1000, endedAt: 2000, outcome: 'error' as const, retryReason: null,
+  };
+  const history: InvocationHistoryResponse = { items: [invocation], dailyUsed: 1, dailyCap: 5 };
 
   async function boot() {
     const view = render(<App />);
@@ -106,6 +112,7 @@ describe('conversation controls and drafts', () => {
         if (url.startsWith('/api/state')) return json({ me, members: [me, agent], conversations: [dm, group], stopped: false });
         if (url.includes('/c-dm/messages')) return json([msg('c-dm', 'hello from the private chat')]);
         if (url.includes('/c-group/messages')) return json([]);
+        if (url.endsWith('/invocations')) return json({ items: [], dailyUsed: 0, dailyCap: 5 });
         return json({});
       }),
     );
@@ -353,5 +360,111 @@ describe('conversation controls and drafts', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '加载失败，点击重试' })); });
     expect(screen.queryByRole('button', { name: '加载失败，点击重试' })).toBeNull();
     expect(screen.queryByText(BANNER)).toBeNull();
+  });
+
+  it('keeps history scoped to its opening conversation through selection changes and refreshes', async () => {
+    await boot();
+    expect(screen.queryByRole('button', { name: '调用记录' })).toBeNull();
+    await select('bot');
+    vi.mocked(fetch).mockResolvedValueOnce(json({ ...history, items: [{ ...invocation, reason: 'private-only' }] }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    const dialog = screen.getByRole('dialog', { name: '调用记录' });
+    expect(within(dialog).getByText('private-only')).toBeTruthy();
+    const read = vi.mocked(fetch).mock.calls.at(-1)!;
+    expect(read[0]).toBe('/api/conversations/c-dm/invocations');
+    expect(read[1]?.signal).toBeInstanceOf(AbortSignal);
+    await select('team');
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/invocations'))).toHaveLength(1);
+    expect(within(dialog).getByText('private-only')).toBeTruthy();
+    vi.mocked(fetch).mockResolvedValueOnce(json(history));
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: '刷新' })); });
+    expect(vi.mocked(fetch)).toHaveBeenLastCalledWith('/api/conversations/c-dm/invocations', expect.objectContaining({ method: 'GET' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭调用记录' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    expect(vi.mocked(fetch)).toHaveBeenLastCalledWith('/api/conversations/c-group/invocations', expect.objectContaining({ method: 'GET' }));
+    expect(screen.getByText('此会话暂无调用记录。')).toBeTruthy();
+    expect(screen.queryByText('private-only')).toBeNull();
+  });
+
+  it.each(['fetch', 'body'])('closing history cancels its pending %s read without reporting hub-down', async (phase) => {
+    await boot();
+    await select('bot');
+    const pending = deferredResponse();
+    let signal: AbortSignal | undefined;
+    vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {
+      signal = init?.signal ?? undefined;
+      signal?.addEventListener('abort', () => pending.reject(new DOMException('closed', 'AbortError')));
+      if (phase === 'fetch') return pending.promise;
+      const response = new Response('{}');
+      response.json = () => pending.promise;
+      return response;
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    expect(screen.getByText('正在读取调用记录…')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '关闭调用记录' })); });
+    expect(signal?.aborted).toBe(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText(BANNER)).toBeNull();
+    expect(screen.getByText('已连接 hub')).toBeTruthy();
+  });
+
+  it('recovers the connection when a failed history read is refreshed successfully', async () => {
+    await boot();
+    await select('bot');
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError('offline'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    expect(screen.getByText(BANNER)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('刷新失败：hub 没有运行');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '刷新' })); });
+    expect(screen.getByText('此会话暂无调用记录。')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(BANNER)).toBeNull();
+  });
+
+  it('retries the recorded invocation and refreshes its captured conversation history', async () => {
+    await boot();
+    await select('bot');
+    vi.mocked(fetch).mockResolvedValueOnce(json(history));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    await select('team');
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(json({ started: true }))
+      .mockResolvedValueOnce(json({ ...history, dailyUsed: 2, items: [{ ...invocation, retryReason: 'superseded' }] }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试 bot 的调用' })); });
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith('/api/invocations/i%20%2Fdm/retry', expect.objectContaining({ method: 'POST' }));
+    expect(vi.mocked(fetch)).toHaveBeenLastCalledWith('/api/conversations/c-dm/invocations', expect.objectContaining({ method: 'GET' }));
+    expect(screen.getByText('已开始重试，调用记录将自动更新。')).toBeTruthy();
+    expect(screen.getByText('今日调用：2 / 5')).toBeTruthy();
+    expect((screen.getByRole('button', { name: '重试 bot 的调用' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it.each([
+    { kind: 'admission refusal', result: { started: false, reason: 'capped' }, status: 200, feedback: '未能重试：已达到今日调用上限。' },
+    { kind: 'HTTP error', result: { error: 'retry unavailable' }, status: 503, feedback: '重试请求未确认：retry unavailable' },
+  ])('surfaces retry $kind and refreshes history afterwards', async ({ result, status, feedback }) => {
+    await boot();
+    await select('bot');
+    vi.mocked(fetch).mockResolvedValueOnce(json(history));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    vi.mocked(fetch).mockResolvedValueOnce(json(result, status)).mockResolvedValueOnce(json(history));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试 bot 的调用' })); });
+    expect(screen.getByRole('alert').textContent).toContain(feedback);
+    expect(vi.mocked(fetch)).toHaveBeenLastCalledWith('/api/conversations/c-dm/invocations', expect.objectContaining({ method: 'GET' }));
+    expect(screen.queryByText('已开始重试，调用记录将自动更新。')).toBeNull();
+  });
+
+  it.each(['history', 'retry'])('keeps authentication expiry terminal after a %s request is rejected', async (request) => {
+    await boot();
+    await select('bot');
+    vi.mocked(fetch).mockResolvedValueOnce(request === 'history' ? json({}, 401) : json(history));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '调用记录' })); });
+    if (request === 'retry') {
+      vi.mocked(fetch).mockResolvedValueOnce(json({}, 401));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试 bot 的调用' })); });
+    }
+    await act(async () => { FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'ready' }) }); });
+    expect(screen.getByText('访问令牌已失效。')).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(window.localStorage.getItem(TOKEN_KEY)).toBeNull();
   });
 });

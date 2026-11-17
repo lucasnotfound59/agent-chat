@@ -27,11 +27,18 @@ const wait = (ms: number, signal: AbortSignal) =>
     }, { once: true });
   });
 
-/** Answers "reply from <name>: <last message>" after 300 ms, or 4 s when the message contains SLOW. */
+/** Fake-only controls: FAIL_ONCE fails once per message; SLOW delays successful replies by 4 s. */
 function fake(name: string, displayName: string): FakeAdapter {
   const a = new FakeAdapter(name, displayName);
+  const failedMessages = new Set<string>();
   a.handler = async (req: InvokeRequest): Promise<InvokeResult> => {
-    const last = req.newMessages.at(-1)?.body ?? '';
+    const message = req.newMessages.at(-1);
+    const last = message?.body ?? '';
+    if (message && last.includes('FAIL_ONCE') && !failedMessages.has(message.id)) {
+      await wait(300, req.signal);
+      failedMessages.add(message.id);
+      throw new AdapterError('crashed', '模拟一次失败');
+    }
     await wait(last.includes('SLOW') ? 4000 : 300, req.signal);
     return { kind: 'reply', body: `reply from ${displayName}: ${last}`, harnessSessionId: `${name}-session` };
   };

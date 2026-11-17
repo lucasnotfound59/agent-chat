@@ -53,6 +53,32 @@ export interface Message {
   createdAt: number;
 }
 
+export type Outcome = 'replied' | 'silent' | 'timeout' | 'error' | 'interrupted';
+
+export interface Invocation {
+  id: string;
+  conversationId: string;
+  memberId: string;
+  reason: string;
+  startedAt: number;
+  endedAt: number | null;
+  outcome: Outcome | null;
+}
+
+export type RetryRefusal =
+  | 'not_found' | 'stopped' | 'ask' | 'triage' | 'paused' | 'running' | 'unavailable' | 'capped'
+  | 'not_failed' | 'superseded' | 'pending';
+
+export type InvocationHistoryEntry = Invocation & { retryReason: RetryRefusal | null };
+
+export interface InvocationHistoryResponse {
+  items: InvocationHistoryEntry[];
+  dailyUsed: number;
+  dailyCap: number;
+}
+
+export type RetryResult = { started: true } | { started: false; reason: RetryRefusal };
+
 export type HubEvent =
   | { type: 'message'; message: Message }
   | { type: 'typing'; conversationId: string; memberId: string; active: boolean }

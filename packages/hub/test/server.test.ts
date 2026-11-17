@@ -89,6 +89,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await app.close();
+  vi.restoreAllMocks();
 });
 
 const state = async () => (await app.inject({ method: 'GET', url: '/api/state', headers: auth })).json();
@@ -184,6 +185,86 @@ describe('state', () => {
     // no @mention and no triage in this fixture, so nobody answers
     await app.inject({ method: 'POST', url: `/api/conversations/${g.id}/messages`, headers: auth, payload: { body: '大家好' } });
     expect((await state()).conversations.find((c: any) => c.id === g.id).lastMessage).toMatchObject({ body: '大家好' });
+  });
+});
+
+describe('invocation history', () => {
+  const history = (id: string, headers = auth) => app.inject({ method: 'GET', url: `/api/conversations/${id}/invocations`, headers });
+  const firstDm = () => store.listConversations().find((c) => c.kind === 'dm' && c.memberIds.includes(store.listMembers()[1].id))!;
+
+  it('requires authentication, reports unknown conversations, and returns an empty snapshot', async () => {
+    const conversation = firstDm();
+    expect((await history(conversation.id, { authorization: 'Bearer wrong' })).statusCode).toBe(401);
+    expect((await history('missing')).statusCode).toBe(404);
+    expect((await history(conversation.id)).json()).toEqual({ items: [], dailyUsed: 0, dailyCap: conversation.settings.dailyInvocationCap });
+  });
+
+  it('returns only the latest 50 launches for this conversation with full-day usage including triage', async () => {
+    const conversation = firstDm();
+    const member = store.listMembers()[1];
+    const other = store.createConversation({ kind: 'group', title: 'Other', memberIds: [member.id] });
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(midnight.getTime() - 1);
+    const old = store.startInvocation(conversation.id, member.id, 'round');
+    store.finishInvocation(old, 'error');
+    now.mockReturnValue(midnight.getTime() + 1);
+    const ids = Array.from({ length: 55 }, (_, i) => {
+      const id = store.startInvocation(conversation.id, member.id, i === 54 ? 'triage' : 'round');
+      store.finishInvocation(id, i === 54 ? 'silent' : 'error');
+      return id;
+    });
+    store.startInvocation(other.id, member.id, 'round');
+    store.updateSettings(conversation.id, { dailyInvocationCap: 60 });
+
+    const response = (await app.inject({ method: 'GET', url: `/api/conversations/${conversation.id}/invocations?limit=500`, headers: auth })).json();
+    expect(response).toMatchObject({ dailyUsed: 55, dailyCap: 60 });
+    expect(response.items.map((item: { id: string }) => item.id)).toEqual([...ids].reverse().slice(0, 50));
+    expect(response.items[0]).toEqual({ ...store.getInvocation(ids[54]), retryReason: 'triage' });
+    expect(response.items[1]).toEqual({ ...store.getInvocation(ids[53]), retryReason: null });
+    expect(response.items.slice(2).every((item: { retryReason: string }) => item.retryReason === 'superseded')).toBe(true);
+  });
+
+  it('reads capped history without notices, writes or scheduler cursor initialization', async () => {
+    const conversation = firstDm();
+    const member = store.listMembers()[1];
+    const id = store.startInvocation(conversation.id, member.id, 'round');
+    store.finishInvocation(id, 'timeout');
+    store.updateSettings(conversation.id, { dailyInvocationCap: 1 });
+    const emit = vi.spyOn(bus, 'emit');
+    for (let i = 0; i < 2; i++) {
+      expect((await history(conversation.id)).json()).toEqual({
+        items: [{ ...store.getInvocation(id), retryReason: 'capped' }], dailyUsed: 1, dailyCap: 1,
+      });
+    }
+    expect(emit).not.toHaveBeenCalled();
+    expect(store.listMessages(conversation.id)).toEqual([]);
+    expect(store.listInvocations(conversation.id)).toHaveLength(1);
+
+    store.updateSettings(conversation.id, { dailyInvocationCap: 10 });
+    store.addMessage({ conversationId: conversation.id, senderId: store.listMembers()[0].id, body: 'stored history' });
+    // resumeAll kicks every conversation; without a history-created cursor it will not replay old input.
+    await app.inject({ method: 'POST', url: '/api/resume', headers: auth });
+    await wait(30);
+    expect(fa.calls).toHaveLength(0);
+  });
+
+  it('makes POST authoritative and refuses a duplicate source after a completed retry', async () => {
+    const conversation = firstDm();
+    const member = store.listMembers()[1];
+    const id = store.startInvocation(conversation.id, member.id, 'round');
+    store.finishInvocation(id, 'timeout');
+    const retry = () => app.inject({ method: 'POST', url: `/api/invocations/${id}/retry`, headers: auth });
+    expect((await history(conversation.id)).json().items[0].retryReason).toBeNull();
+    await app.inject({ method: 'POST', url: '/api/stop', headers: auth });
+    expect((await retry()).json()).toEqual({ started: false, reason: 'stopped' });
+    expect(store.listInvocations(conversation.id)).toHaveLength(1);
+    await app.inject({ method: 'POST', url: '/api/resume', headers: auth });
+    expect((await retry()).json()).toEqual({ started: true });
+    await until(() => store.listRecentInvocations(conversation.id)[0].outcome === 'replied');
+    expect((await retry()).json()).toEqual({ started: false, reason: 'superseded' });
+    expect(fa.calls).toHaveLength(1);
+    expect(store.listInvocations(conversation.id)).toHaveLength(2);
   });
 });
 

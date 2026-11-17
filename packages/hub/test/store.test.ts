@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store';
 import { DEFAULT_SETTINGS } from '../src/types';
 
@@ -12,6 +12,8 @@ beforeEach(() => {
   b = store.createMember({ kind: 'agent', name: 'B', adapter: 'fake-b' }).id;
   group = store.createConversation({ kind: 'group', title: 'G', memberIds: [human, a, b] }).id;
 });
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('members', () => {
   it('creates, lists, gets and updates bio', () => {
@@ -83,6 +85,37 @@ describe('agent sessions', () => {
 });
 
 describe('invocations', () => {
+  it('bounds recent history to 50 and preserves insertion order for equal or backwards timestamps', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const other = store.createConversation({ kind: 'dm', title: 'Other', memberIds: [human, a] });
+    const ids = Array.from({ length: 55 }, () => store.startInvocation(group, a, 'round'));
+    store.startInvocation(other.id, a, 'round');
+    now.mockReturnValue(999);
+    const newest = store.startInvocation(group, b, 'triage');
+    const expected = [newest, ...ids.reverse()].slice(0, 50);
+
+    expect(store.listRecentInvocations(group).map((i) => i.id)).toEqual(expected);
+    expect(store.listRecentInvocations(group, 500).map((i) => i.id)).toEqual(expected);
+    expect(store.listRecentInvocations(group, 2).map((i) => i.id)).toEqual(expected.slice(0, 2));
+    expect(store.listRecentInvocations('missing')).toEqual([]);
+    expect(store.listRecentInvocations(group)[0]).toMatchObject({ reason: 'triage', outcome: null, endedAt: null });
+  });
+
+  it('selects the latest non-triage attempt only for the requested conversation and member', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const first = store.startInvocation(group, a, 'round');
+    const retry = store.startInvocation(group, a, 'retry');
+    store.startInvocation(group, a, 'triage');
+    store.startInvocation(group, b, 'round');
+    const other = store.createConversation({ kind: 'dm', title: 'Other', memberIds: [human, a] });
+    store.startInvocation(other.id, a, 'round');
+
+    expect(store.latestMemberInvocation(group, a)?.id).toBe(retry);
+    expect(store.latestMemberInvocation(group, a)?.id).not.toBe(first);
+    expect(store.latestMemberInvocation(group, human)).toBeNull();
+    expect(store.latestMemberInvocation('missing', a)).toBeNull();
+  });
+
   it('tracks outcome, counts by time and marks unfinished ones', () => {
     const before = Date.now();
     const i1 = store.startInvocation(group, a, 'round');
