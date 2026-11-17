@@ -53,7 +53,7 @@ type Execution =
   | { kind: 'silent' }
   | { kind: 'timeout' | 'error' | 'aborted'; message: string };
 
-export type RetryRefusal = 'not_found' | 'stopped' | 'ask' | 'triage' | 'paused' | 'running';
+export type RetryRefusal = 'not_found' | 'stopped' | 'ask' | 'triage' | 'paused' | 'running' | 'unavailable' | 'capped';
 
 export class Scheduler {
   private readonly states = new Map<string, ConvState>();
@@ -107,7 +107,7 @@ export class Scheduler {
     for (const c of this.deps.store.listConversations()) if (c.kind !== 'ask') this.kick(c.id);
   }
 
-  /** Why `retryInvocation` would refuse right now, or null when it would start. Synchronous, so a route can answer honestly. */
+  /** Why a retry would refuse right now. Synchronous for the route; may post the once-a-day cap notice. */
   retryRefusal(invocationId: string): RetryRefusal | null {
     const inv = this.deps.store.getInvocation(invocationId);
     if (!inv) return 'not_found';
@@ -119,6 +119,8 @@ export class Scheduler {
     if (inv.reason === 'triage') return 'triage';
     if (conv.settings.paused) return 'paused';
     if (this.states.get(conv.id)?.running) return 'running';
+    if (!agent.adapter || !this.deps.adapters.has(agent.adapter) || !this.deps.isAvailable(agent.adapter)) return 'unavailable';
+    if (!this.underDailyCap(conv, this.state(conv.id))) return 'capped';
     return null;
   }
 

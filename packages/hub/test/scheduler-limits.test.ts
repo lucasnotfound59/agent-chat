@@ -292,6 +292,57 @@ describe('global stop', () => {
 });
 
 describe('errors', () => {
+  it('refuses retries at the daily cap and allows them after the cap is raised', async () => {
+    const t = setup();
+    t.store.updateSettings(t.dm.id, { dailyInvocationCap: 1 });
+    t.fa.handler = async () => {
+      throw new AdapterError('timeout', 'no result');
+    };
+    t.say(t.dm.id, 'hi');
+    await t.settle();
+    const invocationId = t.store.listInvocations(t.dm.id)[0].id;
+
+    expect(t.scheduler.retryRefusal(invocationId)).toBe('capped');
+    expect(await t.scheduler.retryInvocation(invocationId)).toBe(false);
+    expect(await t.scheduler.retryInvocation(invocationId)).toBe(false);
+    expect(t.fa.calls).toHaveLength(1);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(1);
+    expect(t.bodies(t.dm.id).filter((body) => body.includes('上限'))).toHaveLength(1);
+
+    t.store.updateSettings(t.dm.id, { dailyInvocationCap: 2 });
+    t.fa.handler = async () => ({ kind: 'reply', body: 'now ok', harnessSessionId: 's' });
+    expect(t.scheduler.retryRefusal(invocationId)).toBeNull();
+    expect(await t.scheduler.retryInvocation(invocationId)).toBe(true);
+    await t.settle();
+    expect(t.fa.calls).toHaveLength(2);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(2);
+    expect(t.scheduler.retryRefusal(invocationId)).toBe('capped');
+  });
+
+  it('refuses retries while the agent is unavailable and allows them after recovery', async () => {
+    const t = setup();
+    t.fa.handler = async () => {
+      throw new AdapterError('timeout', 'no result');
+    };
+    t.say(t.dm.id, 'hi');
+    await t.settle();
+    const invocationId = t.store.listInvocations(t.dm.id)[0].id;
+    t.unavailable.add(t.fa.name);
+
+    expect(t.scheduler.retryRefusal(invocationId)).toBe('unavailable');
+    expect(await t.scheduler.retryInvocation(invocationId)).toBe(false);
+    expect(t.fa.calls).toHaveLength(1);
+    expect(t.store.listInvocations(t.dm.id)).toHaveLength(1);
+
+    t.unavailable.delete(t.fa.name);
+    t.fa.handler = async () => ({ kind: 'reply', body: 'back', harnessSessionId: 's' });
+    expect(t.scheduler.retryRefusal(invocationId)).toBeNull();
+    expect(await t.scheduler.retryInvocation(invocationId)).toBe(true);
+    await t.settle();
+    expect(t.fa.calls).toHaveLength(2);
+    expect(t.bodies(t.dm.id).at(-1)).toBe('back');
+  });
+
   it('posts a retryable system message on timeout and retries on request', async () => {
     const t = setup();
     t.fa.handler = async () => {

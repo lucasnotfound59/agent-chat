@@ -29,4 +29,21 @@ describe('ChatHeader', () => {
     render(<ChatHeader conversation={null} memberNames={[]} stopped={false} onTogglePause={() => {}} onStop={() => {}} onResume={() => {}} />);
     expect(screen.getByRole('button', { name: '■ 全部停止' })).toBeTruthy();
   });
+
+  it('opens settings for the selected conversation only when a handler is provided', () => {
+    const onSettings = vi.fn();
+    const actions = { onTogglePause: vi.fn(), onStop: vi.fn(), onResume: vi.fn() };
+    const { rerender } = render(<ChatHeader conversation={group} memberNames={[]} stopped={false} onSettings={onSettings} {...actions} />);
+    fireEvent.click(screen.getByRole('button', { name: '会话设置' }));
+    expect(onSettings).toHaveBeenCalledOnce();
+
+    rerender(<ChatHeader conversation={{ ...group, kind: 'dm' }} memberNames={[]} stopped={false} onSettings={onSettings} {...actions} />);
+    expect(screen.getByRole('button', { name: '会话设置' })).toBeTruthy();
+
+    rerender(<ChatHeader conversation={null} memberNames={[]} stopped={false} onSettings={onSettings} {...actions} />);
+    expect(screen.queryByRole('button', { name: '会话设置' })).toBeNull();
+
+    rerender(<ChatHeader conversation={group} memberNames={[]} stopped={false} {...actions} />);
+    expect(screen.queryByRole('button', { name: '会话设置' })).toBeNull();
+  });
 });

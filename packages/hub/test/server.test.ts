@@ -499,6 +499,28 @@ describe('ask routes', () => {
     expect((await retry(invocationId)).json()).toEqual({ started: false, reason: 'ask' });
   });
 
+  it('retry reports a reached cap or unavailable agent without starting another invocation', async () => {
+    const retry = (id: string) => app.inject({ method: 'POST', url: `/api/invocations/${id}/retry`, headers: auth });
+    const members = store.listMembers();
+    const a = members.find((m) => m.adapter === fa.name)!;
+    const b = members.find((m) => m.adapter === fb.name)!;
+    const conversations = store.listConversations();
+    const aDm = conversations.find((c) => c.kind === 'dm' && c.memberIds.includes(a.id))!;
+    const bDm = conversations.find((c) => c.kind === 'dm' && c.memberIds.includes(b.id))!;
+    const capped = store.startInvocation(aDm.id, a.id, 'round');
+    store.finishInvocation(capped, 'timeout');
+    store.updateSettings(aDm.id, { dailyInvocationCap: 1 });
+    const unavailable = store.startInvocation(bDm.id, b.id, 'round');
+    store.finishInvocation(unavailable, 'error');
+
+    expect((await retry(capped)).json()).toEqual({ started: false, reason: 'capped' });
+    expect((await retry(unavailable)).json()).toEqual({ started: false, reason: 'unavailable' });
+    expect(fa.calls).toHaveLength(0);
+    expect(fb.calls).toHaveLength(0);
+    expect(store.listInvocations(aDm.id)).toHaveLength(1);
+    expect(store.listInvocations(bDm.id)).toHaveLength(1);
+  });
+
   it('lists members with availability', async () => {
     const r = await app.inject({ method: 'GET', url: '/api/members', headers: auth });
     expect(r.json()).toEqual([

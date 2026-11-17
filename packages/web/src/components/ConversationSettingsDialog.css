@@ -1,0 +1,41 @@
+.dialog-backdrop.conversation-settings-backdrop {
+  z-index: 20;
+  padding: 16px;
+}
+
+.dialog.conversation-settings {
+  --settings-secondary: #6b6b70;
+  width: min(100%, 420px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  gap: 18px;
+  border: 1px solid var(--line);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
+  outline: none;
+}
+
+.conversation-settings-heading p {
+  margin: 6px 0 0;
+  color: var(--settings-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.conversation-settings .field label { font-weight: 500; }
+.conversation-settings .field input { width: 100%; min-width: 0; }
+.conversation-settings-help { margin: 0; color: var(--settings-secondary); font-size: 12px; line-height: 1.5; }
+.conversation-settings .dialog-error { overflow-wrap: anywhere; }
+.conversation-settings input:focus-visible,
+.conversation-settings button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.conversation-settings input[aria-invalid="true"] { border-color: var(--danger); }
+.conversation-settings :disabled { opacity: 0.55; cursor: default; }
+.conversation-settings .dialog-actions button { min-height: 36px; }
+
+@media (prefers-color-scheme: dark) {
+  .dialog.conversation-settings { --settings-secondary: #a6a6ad; }
+}
+
+@media (max-width: 480px) {
+  .dialog-backdrop.conversation-settings-backdrop { padding: 12px; }
+  .dialog.conversation-settings { max-height: calc(100dvh - 24px); padding: 16px; }
+}

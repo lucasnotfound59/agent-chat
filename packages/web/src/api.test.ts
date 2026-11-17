@@ -27,6 +27,14 @@ describe('createApi', () => {
     expect(f.calls[0].url).toBe('/api/conversations/c1/messages?limit=50&beforeSeq=42');
   });
 
+  it('patches only the supplied settings on the captured conversation', async () => {
+    const f = fakeFetch(200, { id: 'c 1' });
+    await createApi('tok', f.impl).updateSettings('c 1', { dailyInvocationCap: 0, timeoutMs: 1500 });
+    expect(f.calls[0].url).toBe('/api/conversations/c%201/settings');
+    expect(f.calls[0].init.method).toBe('PATCH');
+    expect(JSON.parse(String(f.calls[0].init.body))).toEqual({ dailyInvocationCap: 0, timeoutMs: 1500 });
+  });
+
   it('maps 401, network failure and other errors', async () => {
     await expect(createApi('tok', fakeFetch(401, { error: 'unauthorized' }).impl).state()).rejects.toBeInstanceOf(UnauthorizedError);
     const down = (async () => {

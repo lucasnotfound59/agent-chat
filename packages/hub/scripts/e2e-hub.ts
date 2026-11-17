@@ -65,5 +65,10 @@ const app = buildServer({
   refreshAvailability: () => monitor.refresh(),
   webRoot: resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist'),
 });
+// Test-only, read-only observation; buildServer's authentication hook also protects this route.
+app.get<{ Params: { id: string } }>('/api/e2e/conversations/:id/invocation-count', async (req, reply) => {
+  if (!store.getConversation(req.params.id)) return reply.code(404).send({ error: 'unknown conversation' });
+  return { count: store.listInvocations(req.params.id).length };
+});
 await app.listen({ port, host: '127.0.0.1' });
 console.log(`e2e hub listening on http://127.0.0.1:${port}`);

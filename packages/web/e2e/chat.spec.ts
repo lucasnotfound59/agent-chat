@@ -101,3 +101,156 @@ test('after the connection drops, the page reconnects and catches up', async ({ 
   await expect(page.getByText('reply from Alpha: 断线时-1', { exact: true })).toBeVisible({ timeout: 15000 });
   await expect(page.getByText('已连接 hub')).toBeVisible();
 });
+
+test('keeps a separate unfinished draft when switching conversations', async ({ page }) => {
+  await open(page);
+  await conv(page, 'Alpha').click();
+  await box(page).fill('Alpha 的未发送草稿');
+  await conv(page, 'Beta').click();
+  await expect(box(page)).toHaveValue('');
+  await box(page).fill('Beta 的未发送草稿');
+  await conv(page, 'Alpha').click();
+  await expect(box(page)).toHaveValue('Alpha 的未发送草稿');
+  await conv(page, 'Beta').click();
+  await expect(box(page)).toHaveValue('Beta 的未发送草稿');
+});
+
+test('a completed send preserves edits made while the request was pending', async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let received!: () => void;
+  const started = new Promise<void>((resolve) => { received = resolve; });
+  await page.route('**/api/conversations/*/messages', async (route) => {
+    if (route.request().method() === 'POST') {
+      received();
+      await held;
+    }
+    await route.continue();
+  });
+  await open(page);
+  await conv(page, 'Alpha').click();
+  await send(page, '草稿测试第一条');
+  await started;
+  await box(page).fill('等待发送时写的第二条');
+  await conv(page, 'Beta').click();
+  await box(page).fill('另一会话的草稿');
+  await conv(page, 'Alpha').click();
+  await expect(box(page)).toHaveValue('等待发送时写的第二条');
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
+  release();
+  await expect(page.getByText('草稿测试第一条', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
+  await expect(box(page)).toHaveValue('等待发送时写的第二条');
+  await conv(page, 'Beta').click();
+  await expect(box(page)).toHaveValue('另一会话的草稿');
+});
+
+test('a failed send keeps its draft and error across chat switches, then succeeds on retry', async ({ page }) => {
+  let fail = true;
+  await page.route('**/api/conversations/*/messages', async (route) => {
+    if (route.request().method() === 'POST' && fail) {
+      fail = false;
+      await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '临时发送失败' }) });
+      return;
+    }
+    await route.continue();
+  });
+  await open(page);
+  await conv(page, 'Alpha').click();
+  await send(page, '发送重试的草稿');
+  await expect(page.getByRole('alert')).toContainText('临时发送失败');
+  await conv(page, 'Beta').click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await conv(page, 'Alpha').click();
+  await expect(box(page)).toHaveValue('发送重试的草稿');
+  await expect(page.getByRole('alert')).toContainText('临时发送失败');
+  await box(page).press('Enter');
+  await expect(page.getByText('发送重试的草稿', { exact: true })).toBeVisible();
+  await expect(box(page)).toHaveValue('');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('conversation settings persist and recover from a failed save', async ({ page, request }, testInfo) => {
+  await open(page);
+  await newGroup(page, 'e2e 设置群', ['Alpha']);
+  await page.getByRole('button', { name: '会话设置', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '会话设置', exact: true });
+  await dialog.getByLabel('每日调用上限', { exact: true }).fill('12');
+  await dialog.getByLabel('回复超时（秒）', { exact: true }).fill('90.5');
+  await dialog.getByLabel('消息合并等待（秒）', { exact: true }).fill('0.25');
+  await dialog.getByLabel('最大连续轮数', { exact: true }).fill('2');
+  await page.route('**/api/conversations/*/settings', (route) => route.fulfill({
+    status: 500,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: '暂时无法保存设置' }),
+  }), { times: 1 });
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('暂时无法保存设置');
+  await expect(dialog.getByLabel('每日调用上限', { exact: true })).toHaveValue('12');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  await page.getByRole('button', { name: '会话设置', exact: true }).click();
+  await expect(dialog.getByLabel('每日调用上限', { exact: true })).toHaveValue('12');
+  await expect(dialog.getByLabel('回复超时（秒）', { exact: true })).toHaveValue('90.5');
+  await expect(dialog.getByLabel('消息合并等待（秒）', { exact: true })).toHaveValue('0.25');
+  await expect(dialog.getByLabel('最大连续轮数', { exact: true })).toHaveValue('2');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await dialog.screenshot({ path: testInfo.outputPath('conversation-settings-light.png') });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await dialog.screenshot({ path: testInfo.outputPath('conversation-settings-dark.png') });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const bounds = await dialog.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await dialog.screenshot({ path: testInfo.outputPath('conversation-settings-narrow.png') });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  const state = await (await request.get('/api/state', { headers: auth })).json();
+  const group = state.conversations.find((c: { title: string }) => c.title === 'e2e 设置群');
+  expect(group.settings).toMatchObject({
+    dailyInvocationCap: 12,
+    timeoutMs: 90500,
+    debounceMs: 250,
+    maxAgentRounds: 2,
+    paused: false,
+  });
+  await page.getByRole('button', { name: '会话设置', exact: true }).click();
+  await dialog.getByLabel('每日调用上限', { exact: true }).fill('0');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await send(page, '@Alpha 设置为零后不调用');
+  await expect(page.getByText('今日唤起次数已达上限（0），agent 暂停发言。', { exact: true })).toBeVisible();
+  const invocations = await request.get(`/api/e2e/conversations/${group.id}/invocation-count`, { headers: auth });
+  expect(invocations.ok()).toBe(true);
+  expect(await invocations.json()).toEqual({ count: 0 });
+  await expect(page.getByText('reply from Alpha: @Alpha 设置为零后不调用', { exact: true })).toHaveCount(0);
+});
+
+test('retrying stop after a lost response keeps all agents stopped', async ({ page, request }) => {
+  await open(page);
+  await page.route('**/api/stop', async (route) => {
+    // The server accepts the stop and broadcasts it, but the HTTP response fails on its way back.
+    await route.fetch();
+    await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: '响应丢失' }) });
+  }, { times: 1 });
+  try {
+    await page.getByRole('button', { name: '■ 全部停止', exact: true }).click();
+    await expect(page.getByRole('button', { name: '▶ 恢复', exact: true })).toBeVisible();
+    const retryStop = page.getByRole('button', { name: '重试停止全部 agent', exact: true });
+    await expect(retryStop).toBeVisible();
+    const retryResponse = page.waitForResponse((response) =>
+      response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/stop');
+    await retryStop.click();
+    expect((await retryResponse).ok()).toBe(true);
+    await expect(page.getByText('停止全部 agent失败：响应丢失', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '▶ 恢复', exact: true })).toBeVisible();
+    const state = await (await request.get('/api/state', { headers: auth })).json();
+    expect(state.stopped).toBe(true);
+  } finally {
+    await request.post('/api/resume', { headers: auth });
+  }
+});

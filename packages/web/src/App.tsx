@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import { ChatHeader } from './components/ChatHeader';
 import { Composer } from './components/Composer';
+import { ConversationSettingsDialog } from './components/ConversationSettingsDialog';
 import { MessageList } from './components/MessageList';
 import { NewGroupDialog } from './components/NewGroupDialog';
 import { Sidebar } from './components/Sidebar';
 import { takeToken } from './token';
-import { useChat } from './useChat';
+import type { Conversation } from './types';
+import { useChat, type OperationStatus } from './useChat';
+import { useDrafts } from './useDrafts';
 
 export function App() {
   const [token] = useState(() => takeToken());
@@ -27,13 +30,16 @@ function NoToken({ expired }: { expired: boolean }) {
 
 function Chat({ token }: { token: string }) {
   const chat = useChat(token);
+  const drafts = useDrafts(chat.send);
   const [dialog, setDialog] = useState(false);
+  const [settingsConversation, setSettingsConversation] = useState<Conversation | null>(null);
   const { state } = chat;
   if (state.connection === 'unauthorized') return <NoToken expired />;
 
   const conv = state.conversations.find((c) => c.id === chat.activeId) ?? null;
   const convMembers = conv ? state.members.filter((m) => conv.memberIds.includes(m.id)) : [];
   const candidates = conv?.kind === 'group' ? convMembers.filter((m) => m.kind === 'agent') : [];
+  const draft = conv ? drafts.get(conv.id) : null;
 
   return (
     <div className="app">
@@ -52,14 +58,28 @@ function Chat({ token }: { token: string }) {
           onTogglePause={() => void chat.togglePause()}
           onStop={() => void chat.stop()}
           onResume={() => void chat.resume()}
+          onSettings={() => setSettingsConversation(conv)}
         />
         {(state.connection === 'hub_down' || state.connection === 'closed') && (
           <div className="banner" role="status">
             hub 没有运行，请在终端运行 <code>npm run hub</code>，页面会自动重连。
           </div>
         )}
+        <OperationFeedback status={chat.syncStatus} label="同步会话" onRetry={() => void chat.resync()} />
+        <OperationFeedback
+          status={chat.stopStatus}
+          label={chat.stopStatus?.target === false ? '恢复全部 agent' : '停止全部 agent'}
+          onRetry={() => void chat.retryStop()}
+        />
+        <OperationFeedback status={chat.availabilityStatus} label="检查可用状态" onRetry={() => void chat.refreshAvailability()} />
         {conv ? (
           <>
+            <OperationFeedback status={chat.messageStatus} label="加载消息" onRetry={() => void chat.loadLatest(conv.id)} />
+            <OperationFeedback
+              status={chat.pauseStatus}
+              label={chat.pauseStatus?.target === false ? '恢复本群' : '暂停本群'}
+              onRetry={() => void chat.retryPause()}
+            />
             <MessageList
               key={`messages-${conv.id}`}
               messages={state.messages[conv.id] ?? []}
@@ -72,7 +92,11 @@ function Chat({ token }: { token: string }) {
             <Composer
               key={`composer-${conv.id}`}
               candidates={candidates}
-              onSend={chat.send}
+              value={draft?.text ?? ''}
+              sending={draft?.sending ?? false}
+              error={draft?.error ?? null}
+              onChange={(text) => drafts.change(conv.id, text)}
+              onSend={() => drafts.send(conv.id)}
               placeholder={conv.kind === 'ask' ? '在这里插话，被问的 agent 会回答' : '发消息，@ 提到成员'}
             />
           </>
@@ -90,6 +114,25 @@ function Chat({ token }: { token: string }) {
           }}
         />
       )}
+      {settingsConversation && (
+        <ConversationSettingsDialog
+          key={settingsConversation.id}
+          conversation={settingsConversation}
+          onSave={(patch) => chat.updateSettings(settingsConversation.id, patch)}
+          onClose={() => setSettingsConversation((current) => current === settingsConversation ? null : current)}
+        />
+      )}
+    </div>
+  );
+}
+
+function OperationFeedback({ status, label, onRetry }: { status?: OperationStatus; label: string; onRetry(): void }) {
+  if (status?.loading) return <div className="operation-status" role="status">{label}中…</div>;
+  if (!status?.error) return null;
+  return (
+    <div className="operation-status operation-error" role="alert">
+      <span>{label}失败：{status.error}</span>
+      <button className="link" onClick={onRetry}>重试{label}</button>
     </div>
   );
 }

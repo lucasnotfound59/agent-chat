@@ -7,9 +7,10 @@ interface Props {
   onTogglePause(): void;
   onStop(): void;
   onResume(): void;
+  onSettings?(): void;
 }
 
-export function ChatHeader({ conversation, memberNames, stopped, onTogglePause, onStop, onResume }: Props) {
+export function ChatHeader({ conversation, memberNames, stopped, onTogglePause, onStop, onResume, onSettings }: Props) {
   const paused = conversation?.settings.paused ?? false;
   return (
     <header className="chat-header">
@@ -18,6 +19,7 @@ export function ChatHeader({ conversation, memberNames, stopped, onTogglePause, 
         {memberNames.length > 0 && <span className="chat-members">{memberNames.join('、')}</span>}
       </div>
       <div className="chat-actions">
+        {conversation && onSettings && <button className="pill" onClick={onSettings}>会话设置</button>}
         {conversation?.kind === 'group' && (
           <button className={`pill${paused ? ' pill-on' : ''}`} aria-pressed={paused} onClick={onTogglePause}>
             {paused ? '▶ 恢复本群' : '⏸ 暂停本群'}

@@ -27,6 +27,13 @@ class FakeSocket {
 
 const BANNER = /页面会自动重连/;
 
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Response>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
 describe('connection handling', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -66,7 +73,7 @@ describe('connection handling', () => {
   });
 });
 
-describe('switching conversations', () => {
+describe('conversation controls and drafts', () => {
   const settings = { debounceMs: 0, maxAgentRounds: 1, dailyInvocationCap: 1, timeoutMs: 1, paused: false };
   const me = { id: 'h1', kind: 'human', name: 'me', bio: '', adapter: null };
   const agent = { id: 'a1', kind: 'agent', name: 'bot', bio: '', adapter: 'x', availability: { ok: true } };
@@ -76,7 +83,19 @@ describe('switching conversations', () => {
   });
   const dm = { id: 'c-dm', kind: 'dm', title: 'bot', settings, memberIds: ['h1', 'a1'], createdAt: 1, lastMessage: null };
   const group = { id: 'c-group', kind: 'group', title: 'team', settings, memberIds: ['h1', 'a1'], createdAt: 2, lastMessage: null };
-  const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+  const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+
+  async function boot() {
+    const view = render(<App />);
+    await act(async () => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'ready' }) });
+    });
+    return view;
+  }
+
+  async function select(title: string) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: title })); });
+  }
 
   beforeEach(() => {
     FakeSocket.instances = [];
@@ -108,5 +127,231 @@ describe('switching conversations', () => {
     });
     expect(container.querySelectorAll('.messages').length).toBe(1);
     expect(screen.queryByText('hello from the private chat')).toBeNull();
+  });
+
+  it('preserves conversation drafts and edits made during a send to a different conversation', async () => {
+    await boot();
+    await select('bot');
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: '  private message  ' } });
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    expect(vi.mocked(fetch).mock.calls.at(-1)).toEqual([
+      '/api/conversations/c-dm/messages',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ body: 'private message' }) }),
+    ]);
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: 'next private message' } });
+    await select('team');
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: 'group draft' } });
+    await act(async () => { pending.resolve(json(msg('c-dm', 'private message'))); });
+    expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('group draft');
+    await select('bot');
+    expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('next private message');
+    await select('team');
+    expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('group draft');
+  });
+
+  it('keeps a failed send with its conversation and clears that unchanged draft after retry', async () => {
+    await boot();
+    await select('bot');
+    fireEvent.change(screen.getByRole('textbox', { name: '消息' }), { target: { value: 'keep this draft' } });
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await select('team');
+    await act(async () => { pending.resolve(json({ error: 'send unavailable' }, 503)); });
+    expect(screen.queryByText(/发送失败/)).toBeNull();
+    await select('bot');
+    expect(screen.getByText('发送失败：send unavailable')).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('keep this draft');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })); });
+    expect((screen.getByRole('textbox', { name: '消息' }) as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByText(/发送失败/)).toBeNull();
+  });
+
+  it('retries message loading with visible progress and clears its failure', async () => {
+    await boot();
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    await select('bot');
+    expect(screen.getByText('加载消息中…')).toBeTruthy();
+    await act(async () => { pending.resolve(json({ error: 'messages unavailable' }, 503)); });
+    expect(screen.getByText('加载消息失败：messages unavailable')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试加载消息' })); });
+    expect(screen.getByText('hello from the private chat')).toBeTruthy();
+    expect(screen.queryByText(/加载消息失败/)).toBeNull();
+  });
+
+  it('keeps message failures scoped to their conversation', async () => {
+    await boot();
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: 'private chat unavailable' }, 503));
+    await select('bot');
+    expect(screen.getByText('加载消息失败：private chat unavailable')).toBeTruthy();
+    await select('team');
+    expect(screen.queryByText(/加载消息失败/)).toBeNull();
+  });
+
+  it('ignores an old network failure after a newer message attempt succeeds', async () => {
+    await boot();
+    const old = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(old.promise);
+    await select('bot');
+    await select('bot');
+    expect(screen.getByText('hello from the private chat')).toBeTruthy();
+    await act(async () => { old.reject(new TypeError('offline')); });
+    expect(screen.queryByText(/加载消息失败/)).toBeNull();
+    expect(screen.queryByText(BANNER)).toBeNull();
+  });
+
+  it('retries a failed initial state sync without an existing conversation', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: 'state unavailable' }, 503));
+    await boot();
+    expect(screen.getByText('同步会话失败：state unavailable')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试同步会话' })); });
+    expect(screen.getByRole('button', { name: 'bot' })).toBeTruthy();
+    expect(screen.queryByText(/同步会话失败/)).toBeNull();
+  });
+
+  it.each([
+    { action: 'stop', button: '■ 全部停止', label: '停止全部 agent', result: { stopped: true }, initialEvent: null },
+    { action: 'resume', button: '▶ 恢复', label: '恢复全部 agent', result: { stopped: false }, initialEvent: { type: 'stopped', stopped: true } },
+    { action: 'pause group', button: '⏸ 暂停本群', label: '暂停本群', result: { ...group, settings: { ...settings, paused: true } }, initialEvent: null },
+    { action: 'resume group', button: '▶ 恢复本群', label: '恢复本群', result: group, initialEvent: { type: 'conversation', conversation: { ...group, settings: { ...settings, paused: true } } } },
+    { action: 'refresh availability', button: '重新检查可用状态', label: '检查可用状态', result: { x: { ok: true } }, initialEvent: null },
+  ])('shows and recovers from $action failures', async ({ button, label, result, initialEvent }) => {
+    await boot();
+    await select('team');
+    if (initialEvent) act(() => FakeSocket.instances[0].onmessage?.({ data: JSON.stringify(initialEvent) }));
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: 'temporarily unavailable' }, 503));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: button })); });
+    expect(screen.getByText(`${label}失败：temporarily unavailable`)).toBeTruthy();
+    const retry = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(retry.promise);
+    fireEvent.click(screen.getByRole('button', { name: `重试${label}` }));
+    expect(screen.getByText(`${label}中…`)).toBeTruthy();
+    await act(async () => { retry.resolve(json(result)); });
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    expect(screen.queryByText(`${label}中…`)).toBeNull();
+  });
+
+  it.each([
+    {
+      action: 'stop', button: '■ 全部停止', retry: '重试停止全部 agent',
+      event: { type: 'stopped', stopped: true }, result: { stopped: true },
+      path: '/api/stop', init: { method: 'POST' },
+    },
+    {
+      action: 'pause', button: '⏸ 暂停本群', retry: '重试暂停本群',
+      event: { type: 'conversation', conversation: { ...group, settings: { ...settings, paused: true } } },
+      result: { ...group, settings: { ...settings, paused: true } },
+      path: '/api/conversations/c-group/settings', init: { method: 'PATCH', body: JSON.stringify({ paused: true }) },
+    },
+  ])('retries the original $action intent when a server event arrives before the HTTP failure', async ({ button, retry, event, result, path, init }) => {
+    await boot();
+    await select('team');
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    await act(async () => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify(event) });
+      pending.resolve(json({ error: 'response failed' }, 503));
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(json(result));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: retry })); });
+    expect(vi.mocked(fetch)).toHaveBeenLastCalledWith(path, expect.objectContaining(init));
+  });
+
+  it('keeps token expiry terminal through later HTTP failures, success, and socket status', async () => {
+    await boot();
+    const stop = deferredResponse();
+    const refresh = deferredResponse();
+    const messages = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(stop.promise).mockReturnValueOnce(refresh.promise).mockReturnValueOnce(messages.promise);
+    fireEvent.click(screen.getByRole('button', { name: '■ 全部停止' }));
+    fireEvent.click(screen.getByRole('button', { name: '重新检查可用状态' }));
+    await select('bot');
+    await act(async () => {
+      stop.resolve(json({}, 401));
+      await Promise.resolve();
+      await Promise.resolve();
+      messages.reject(new TypeError('offline'));
+      refresh.resolve(json({ x: { ok: true } }));
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'ready' }) });
+    });
+    expect(screen.getByText('访问令牌已失效。')).toBeTruthy();
+    expect(screen.queryByText(BANNER)).toBeNull();
+    expect(window.localStorage.getItem(TOKEN_KEY)).toBeNull();
+  });
+
+  it('keeps settings edits and their destination after a failed save and a selection change', async () => {
+    await boot();
+    await select('bot');
+    fireEvent.click(screen.getByRole('button', { name: '会话设置' }));
+    fireEvent.change(screen.getByLabelText('每日调用上限'), { target: { value: '7' } });
+    // The open dialog owns its original conversation even if selection changes elsewhere.
+    await select('team');
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: 'settings unavailable' }, 503));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    expect(screen.getByRole('dialog', { name: '会话设置' })).toBeTruthy();
+    expect(screen.getByText('settings unavailable')).toBeTruthy();
+    expect(vi.mocked(fetch).mock.calls.at(-1)).toEqual([
+      '/api/conversations/c-dm/settings',
+      expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ dailyInvocationCap: 7 }) }),
+    ]);
+    vi.mocked(fetch).mockResolvedValueOnce(json({ ...dm, settings: { ...settings, dailyInvocationCap: 7 } }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await select('bot');
+    fireEvent.click(screen.getByRole('button', { name: '会话设置' }));
+    expect((screen.getByLabelText('每日调用上限') as HTMLInputElement).value).toBe('7');
+  });
+
+  it('does not let a delayed settings response undo a newer pause event', async () => {
+    await boot();
+    await select('team');
+    fireEvent.click(screen.getByRole('button', { name: '会话设置' }));
+    fireEvent.change(screen.getByLabelText('每日调用上限'), { target: { value: '7' } });
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await act(async () => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({
+        type: 'conversation', conversation: { ...group, settings: { ...settings, paused: true, dailyInvocationCap: 7 } },
+      }) });
+      pending.resolve(json({ ...group, settings: { ...settings, dailyInvocationCap: 7 } }));
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: '▶ 恢复本群' })).toBeTruthy();
+  });
+
+  it('does not let a delayed pause response undo newer numeric settings', async () => {
+    await boot();
+    await select('team');
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole('button', { name: '⏸ 暂停本群' }));
+    await act(async () => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({
+        type: 'conversation', conversation: { ...group, settings: { ...settings, paused: true, dailyInvocationCap: 9 } },
+      }) });
+      pending.resolve(json({ ...group, settings: { ...settings, paused: true } }));
+    });
+    fireEvent.click(screen.getByRole('button', { name: '会话设置' }));
+    expect((screen.getByLabelText('每日调用上限') as HTMLInputElement).value).toBe('9');
+  });
+
+  it('shows the older-message retry control after a network error', async () => {
+    const { container } = await boot();
+    vi.mocked(fetch).mockResolvedValueOnce(json(Array.from({ length: 50 }, (_, index) => ({
+      ...msg('c-dm', `message ${index + 1}`), id: `m-${index + 1}`, seq: index + 1,
+    }))));
+    await select('bot');
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError('offline'));
+    await act(async () => { fireEvent.scroll(container.querySelector('.messages')!); });
+    expect(screen.getByRole('button', { name: '加载失败，点击重试' })).toBeTruthy();
+    vi.mocked(fetch).mockResolvedValueOnce(json([]));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '加载失败，点击重试' })); });
+    expect(screen.queryByRole('button', { name: '加载失败，点击重试' })).toBeNull();
+    expect(screen.queryByText(BANNER)).toBeNull();
   });
 });

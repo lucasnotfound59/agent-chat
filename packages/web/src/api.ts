@@ -1,4 +1,4 @@
-import type { Availability, Conversation, Message, StateResponse } from './types';
+import type { Availability, Conversation, Message, Settings, StateResponse } from './types';
 
 export class UnauthorizedError extends Error {}
 export class HubDownError extends Error {}
@@ -36,6 +36,7 @@ export function createApi(token: string, fetchImpl: typeof fetch = (...a) => fet
       call<Message[]>('GET', `${conv(id)}/messages?limit=50${beforeSeq !== undefined ? `&beforeSeq=${beforeSeq}` : ''}`),
     send: (id: string, body: string) => call<Message>('POST', `${conv(id)}/messages`, { body }),
     createGroup: (title: string, memberIds: string[]) => call<Conversation>('POST', '/api/conversations', { title, memberIds }),
+    updateSettings: (id: string, patch: Partial<Settings>) => call<Conversation>('PATCH', `${conv(id)}/settings`, patch),
     setPaused: (id: string, paused: boolean) => call<Conversation>('PATCH', `${conv(id)}/settings`, { paused }),
     stop: () => call<{ stopped: boolean }>('POST', '/api/stop'),
     resume: () => call<{ stopped: boolean }>('POST', '/api/resume'),
