@@ -358,6 +358,20 @@ describe('settings, stop and config', () => {
     await until(() => fa.calls.length === 1);
   });
 
+  it('rejects invalid renames without applying other settings in the same patch', async () => {
+    const patch = (id: string, title: unknown) => app.inject({
+      method: 'PATCH', url: `/api/conversations/${id}/settings`, headers: auth,
+      payload: { title, paused: true },
+    });
+    const group = store.createConversation({ kind: 'group', title: 'Original', memberIds: [] });
+    const dm = store.listConversations().find((c) => c.kind === 'dm')!;
+    const ask = store.createConversation({ kind: 'ask', title: 'A → B', memberIds: [] });
+    for (const [conversation, title] of [[group, '  '], [group, 123], [dm, 'New'], [ask, 'New']] as const) {
+      expect((await patch(conversation.id, title)).statusCode).toBe(400);
+      expect(store.getConversation(conversation.id)).toEqual(conversation);
+    }
+  });
+
   it('ignores unknown settings keys', async () => {
     const s = await state();
     const id = s.conversations[0].id;

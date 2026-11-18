@@ -32,6 +32,7 @@ describe('ConversationSettingsDialog', () => {
     render(<ConversationSettingsDialog conversation={{ ...group, kind }} onSave={onSave} onClose={vi.fn()} />);
     expect(screen.queryByLabelText('消息合并等待（秒）')).toBeNull();
     expect(screen.queryByLabelText('最大连续轮数')).toBeNull();
+    expect(screen.queryByLabelText('群名')).toBeNull();
     change('每日调用上限', '0');
     change('回复超时（秒）', '1.001');
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
@@ -147,7 +148,7 @@ describe('ConversationSettingsDialog', () => {
     opener.focus();
     const onClose = vi.fn();
     const { unmount } = render(<ConversationSettingsDialog conversation={group} onSave={vi.fn()} onClose={onClose} />);
-    const first = input('每日调用上限');
+    const first = input('群名');
     const last = screen.getByRole('button', { name: '保存' });
     expect(document.activeElement).toBe(first);
     fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });

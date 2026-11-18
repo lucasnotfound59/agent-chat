@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { HubDownError, UnauthorizedError, createApi } from './api';
 import { initialState, reduce, type Connection } from './store';
 import { forgetToken } from './token';
-import type { Settings } from './types';
+import type { ConversationSettingsPatch } from './types';
 import { connectHub } from './ws';
 
 export interface OperationStatus {
@@ -144,7 +144,7 @@ export function useChat(token: string) {
     }
   }, [api, handled, reachable]);
 
-  const updateSettings = useCallback(async (id: string, patch: Partial<Settings>) => {
+  const updateSettings = useCallback(async (id: string, patch: ConversationSettingsPatch) => {
     const revision = conversationEvents.current[id] ?? 0;
     try {
       const conversation = await api.updateSettings(id, patch);

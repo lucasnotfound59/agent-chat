@@ -1,4 +1,4 @@
-import type { Availability, Conversation, InvocationHistoryResponse, Message, RetryResult, Settings, StateResponse } from './types';
+import type { Availability, Conversation, InvocationHistoryResponse, Message, RetryResult, ConversationSettingsPatch, StateResponse } from './types';
 
 export class UnauthorizedError extends Error {}
 export class HubDownError extends Error {}
@@ -46,7 +46,7 @@ export function createApi(token: string, fetchImpl: typeof fetch = (...a) => fet
     retryInvocation: (id: string) => call<RetryResult>('POST', `/api/invocations/${encodeURIComponent(id)}/retry`),
     send: (id: string, body: string) => call<Message>('POST', `${conv(id)}/messages`, { body }),
     createGroup: (title: string, memberIds: string[]) => call<Conversation>('POST', '/api/conversations', { title, memberIds }),
-    updateSettings: (id: string, patch: Partial<Settings>) => call<Conversation>('PATCH', `${conv(id)}/settings`, patch),
+    updateSettings: (id: string, patch: ConversationSettingsPatch) => call<Conversation>('PATCH', `${conv(id)}/settings`, patch),
     setPaused: (id: string, paused: boolean) => call<Conversation>('PATCH', `${conv(id)}/settings`, { paused }),
     stop: () => call<{ stopped: boolean }>('POST', '/api/stop'),
     resume: () => call<{ stopped: boolean }>('POST', '/api/resume'),

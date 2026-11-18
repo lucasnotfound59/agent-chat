@@ -310,3 +310,35 @@ test('invocation history shows failures, respects the cap, and safely retries af
   await expect(dialog).toHaveCount(0);
   await expect(page.getByText('reply from Alpha: @Alpha FAIL_ONCE 调用记录-1', { exact: true })).toBeVisible();
 });
+
+test('renaming a group updates both tabs and preserves messages and drafts', async ({ page, context }) => {
+  await open(page);
+  await newGroup(page, '改名前', ['Alpha']);
+  await page.getByRole('button', { name: '⏸ 暂停本群' }).click();
+  await expect(page.getByRole('button', { name: '▶ 恢复本群' })).toBeVisible();
+  await send(page, '群内已有消息');
+  await expect(box(page)).toHaveValue('');
+  const peer = await context.newPage();
+  await open(peer);
+  await conv(peer, '改名前').click();
+  await box(peer).fill('尚未发送的草稿');
+
+  await page.getByRole('button', { name: '会话设置' }).click();
+  const settings = page.getByRole('dialog', { name: '会话设置' });
+  await settings.getByLabel('群名', { exact: true }).fill('  新群名  ');
+  await settings.getByLabel('每日调用上限').fill('17');
+  await settings.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(settings).toHaveCount(0);
+  for (const tab of [page, peer]) {
+    await expect(tab.getByRole('heading', { name: '新群名', exact: true })).toBeVisible();
+    await expect(conv(tab, '新群名')).toBeVisible();
+    await expect(conv(tab, '改名前')).toHaveCount(0);
+  }
+  await expect(box(peer)).toHaveValue('尚未发送的草稿');
+  await page.reload();
+  await conv(page, '新群名').click();
+  await expect(page.locator('main').getByText('群内已有消息', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '会话设置' }).click();
+  await expect(settings.getByLabel('群名', { exact: true })).toHaveValue('新群名');
+  await expect(settings.getByLabel('每日调用上限')).toHaveValue('17');
+});

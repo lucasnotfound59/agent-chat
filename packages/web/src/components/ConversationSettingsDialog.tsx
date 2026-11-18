@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import type { Conversation, Settings } from '../types';
+import type { Conversation, ConversationSettingsPatch, Settings } from '../types';
 import './ConversationSettingsDialog.css';
 
 interface Props {
   conversation: Conversation;
-  onSave(patch: Partial<Settings>): Promise<void>;
+  onSave(patch: ConversationSettingsPatch): Promise<void>;
   onClose(): void;
 }
 
@@ -44,6 +44,8 @@ function parseValue(raw: string, duration: boolean): number | null {
 export function ConversationSettingsDialog({ conversation, onSave, onClose }: Props) {
   const id = useId();
   const original = useRef({ ...conversation.settings });
+  const originalTitle = useRef(conversation.title);
+  const [title, setTitle] = useState(conversation.title);
   const [values, setValues] = useState<Values>(() => ({
     dailyInvocationCap: String(original.current.dailyInvocationCap),
     timeoutMs: seconds(original.current.timeoutMs),
@@ -51,7 +53,7 @@ export function ConversationSettingsDialog({ conversation, onSave, onClose }: Pr
     maxAgentRounds: String(original.current.maxAgentRounds),
   }));
   const [error, setError] = useState<string | null>(null);
-  const [invalidField, setInvalidField] = useState<NumericSetting | null>(null);
+  const [invalidField, setInvalidField] = useState<NumericSetting | 'title' | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const mounted = useRef(false);
@@ -110,7 +112,17 @@ export function ConversationSettingsDialog({ conversation, onSave, onClose }: Pr
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (savingRef.current) return;
-    const patch: Partial<Settings> = {};
+    const patch: ConversationSettingsPatch = {};
+    if (conversation.kind === 'group' && title !== originalTitle.current) {
+      const trimmed = title.trim();
+      if (!trimmed) {
+        setInvalidField('title');
+        setError('请填写群名');
+        (dialog.current?.elements.namedItem('title') as HTMLInputElement | null)?.focus();
+        return;
+      }
+      if (trimmed !== originalTitle.current) patch.title = trimmed;
+    }
     for (const field of visibleFields) {
       const value = parseValue(values[field.key], field.duration);
       if (value === null) {
@@ -140,11 +152,20 @@ export function ConversationSettingsDialog({ conversation, onSave, onClose }: Pr
 
   return (
     <div className="dialog-backdrop conversation-settings-backdrop" onClick={(event) => { if (event.target === event.currentTarget) requestClose(); }}>
-      <form ref={dialog} className="dialog conversation-settings" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`} aria-busy={saving} tabIndex={-1} noValidate onSubmit={submit}>
+      <form ref={dialog} className="dialog conversation-settings" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} aria-describedby={conversation.kind === 'group' ? undefined : `${id}-description`} aria-busy={saving} tabIndex={-1} noValidate onSubmit={submit}>
         <div className="conversation-settings-heading">
           <h3 id={`${id}-title`}>会话设置</h3>
-          <p id={`${id}-description`}>{conversation.title}</p>
+          {conversation.kind !== 'group' && <p id={`${id}-description`}>{conversation.title}</p>}
         </div>
+        {conversation.kind === 'group' && (
+          <div className="field">
+            <label htmlFor={`${id}-title-input`}>群名</label>
+            <input id={`${id}-title-input`} name="title" value={title} disabled={saving}
+              aria-invalid={invalidField === 'title' || undefined}
+              aria-describedby={invalidField === 'title' ? `${id}-error` : undefined}
+              onChange={(event) => setTitle(event.target.value)} />
+          </div>
+        )}
         {visibleFields.map((field) => (
           <div className="field" key={field.key}>
             <label htmlFor={`${id}-${field.key}`}>{field.label}</label>

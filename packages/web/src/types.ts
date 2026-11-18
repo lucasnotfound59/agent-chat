@@ -23,6 +23,8 @@ export interface Settings {
   paused: boolean;
 }
 
+export type ConversationSettingsPatch = Partial<Settings> & { title?: string };
+
 export interface Conversation {
   id: string;
   kind: 'dm' | 'group' | 'ask';

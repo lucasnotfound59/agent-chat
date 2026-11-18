@@ -162,12 +162,13 @@ export class Store {
     return (r?.ask_to as string | null | undefined) ?? null;
   }
 
-  updateSettings(id: string, patch: Partial<Settings>): Conversation {
+  updateSettings(id: string, patch: Partial<Settings>, title?: string): Conversation {
     const c = this.getConversation(id);
     if (!c) throw new Error(`unknown conversation ${id}`);
     const settings = { ...c.settings, ...patch };
-    this.db.prepare('UPDATE conversations SET settings = ? WHERE id = ?').run(JSON.stringify(settings), id);
-    return { ...c, settings };
+    const nextTitle = title ?? c.title;
+    this.db.prepare('UPDATE conversations SET settings = ?, title = ? WHERE id = ?').run(JSON.stringify(settings), nextTitle, id);
+    return { ...c, settings, title: nextTitle };
   }
 
   listConversationMembers(id: string): Member[] {

@@ -200,7 +200,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     async (req, reply) => {
       const before = store.getConversation(req.params.id);
       if (!before) return reply.code(404).send({ error: 'unknown conversation' });
-      const conversation = store.updateSettings(req.params.id, cleanSettings(req.body ?? {}));
+      let title: string | undefined;
+      if (req.body?.title !== undefined) {
+        if (before.kind !== 'group') return reply.code(400).send({ error: '只有群聊可以改名' });
+        if (typeof req.body.title !== 'string' || !req.body.title.trim()) {
+          return reply.code(400).send({ error: '请填写群名' });
+        }
+        title = req.body.title.trim();
+      }
+      const conversation = store.updateSettings(req.params.id, cleanSettings(req.body ?? {}), title);
       if (conversation.settings.paused && !before.settings.paused) scheduler.abortConversation(conversation.id, 'pause');
       if (!conversation.settings.paused && before.settings.paused) scheduler.kick(conversation.id);
       bus.emit({ type: 'conversation', conversation });
