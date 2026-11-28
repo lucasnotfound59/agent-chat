@@ -1,8 +1,49 @@
+import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setup } from './helpers';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
+
+describe('delegate conversations', () => {
+  function makeDelegation(t: ReturnType<typeof setup>) {
+    return t.store.createDelegation({
+      fromId: t.b.id, toId: t.a.id, cwd: t.dataDir, repoRoot: tmpdir(), task: 'Do work', title: '委托',
+    });
+  }
+
+  it('does not schedule agent work on new messages or a kick', async () => {
+    const t = setup({ triage: true });
+    const c = makeDelegation(t);
+    t.say(c.id, '@A do work', [t.a.id]);
+    t.scheduler.kick(c.id);
+    expect(vi.getTimerCount()).toBe(0);
+    await t.settle();
+    expect(t.fa.calls).toEqual([]);
+    expect(t.fb.calls).toEqual([]);
+    expect(t.triage.calls).toEqual([]);
+  });
+
+  it('does not kick a delegation on resume', () => {
+    const t = setup();
+    const c = makeDelegation(t);
+    const kick = vi.spyOn(t.scheduler, 'kick');
+    t.scheduler.resumeAll();
+    expect(kick).not.toHaveBeenCalledWith(c.id);
+    expect(kick).toHaveBeenCalledWith(t.dm.id);
+    t.scheduler.stopAll();
+  });
+
+  it('refuses to retry a delegate invocation', async () => {
+    const t = setup();
+    const c = makeDelegation(t);
+    const id = t.store.startInvocation(c.id, t.a.id, 'delegate');
+    t.store.finishInvocation(id, 'error');
+    expect(t.scheduler.retryRefusal(id)).toBe('delegate');
+    expect(await t.scheduler.retryInvocation(id)).toBe(false);
+    expect(t.fa.calls).toEqual([]);
+  });
+});
 
 describe('private chat', () => {
   it('always invokes the agent, stores its reply and does not loop on its own message', async () => {

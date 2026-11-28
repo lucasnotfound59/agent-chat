@@ -5,6 +5,14 @@ export interface AppConfig {
   /** Adapter name, 'off', or null for automatic. */
   triageAgent: string | null;
   dsh: { provider: string; model: string } | null;
+  delegateDailyCap: number;
+  delegateTimeoutMs: number;
+}
+
+const DEFAULT_CONFIG: AppConfig = { triageAgent: null, dsh: null, delegateDailyCap: 30, delegateTimeoutMs: 1_800_000 };
+
+function positiveInteger(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
 export class ConfigStore {
@@ -24,9 +32,14 @@ export class ConfigStore {
       for (const k of ['token', 'triage']) if (k in raw) keys[k] = raw[k];
       if (Object.keys(keys).length > 0) this.legacyKeys = keys;
       if (typeof raw.token === 'string' && raw.token !== '') this.legacyToken = raw.token;
-      this.config = { triageAgent: typeof raw.triageAgent === 'string' ? raw.triageAgent : null, dsh: raw.dsh ?? null };
+      this.config = {
+        triageAgent: typeof raw.triageAgent === 'string' ? raw.triageAgent : null,
+        dsh: raw.dsh ?? null,
+        delegateDailyCap: positiveInteger(raw.delegateDailyCap, DEFAULT_CONFIG.delegateDailyCap),
+        delegateTimeoutMs: positiveInteger(raw.delegateTimeoutMs, DEFAULT_CONFIG.delegateTimeoutMs),
+      };
     } else {
-      this.config = { triageAgent: null, dsh: null };
+      this.config = { ...DEFAULT_CONFIG };
       this.save();
     }
   }

@@ -6,6 +6,28 @@ import { ConfigStore } from '../src/config';
 import { ensureToken } from '../src/tokenStore';
 
 describe('ConfigStore', () => {
+  it('defaults to 30 delegation rounds per day and a 30 minute timeout', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentchat-'));
+    expect(new ConfigStore(dir).get()).toMatchObject({ delegateDailyCap: 30, delegateTimeoutMs: 1_800_000 });
+  });
+
+  it('reads and preserves positive integer delegate settings from config.json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentchat-'));
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ delegateDailyCap: 7, delegateTimeoutMs: 15_000 }));
+    const config = new ConfigStore(dir);
+    expect(config.get()).toMatchObject({ delegateDailyCap: 7, delegateTimeoutMs: 15_000 });
+    config.update({ triageAgent: 'off' });
+    expect(new ConfigStore(dir).get()).toMatchObject({ delegateDailyCap: 7, delegateTimeoutMs: 15_000 });
+  });
+
+  it('uses the defaults for invalid delegate settings', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentchat-'));
+    for (const value of [0, -1, 2.5, '100', null]) {
+      writeFileSync(join(dir, 'config.json'), JSON.stringify({ delegateDailyCap: value, delegateTimeoutMs: value }));
+      expect(new ConfigStore(dir).get()).toMatchObject({ delegateDailyCap: 30, delegateTimeoutMs: 1_800_000 });
+    }
+  });
+
   it('creates a private config without a token and persists updates', () => {
     const dir = join(mkdtempSync(join(tmpdir(), 'agentchat-')), 'nested');
     const c1 = new ConfigStore(dir);

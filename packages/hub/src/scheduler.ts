@@ -5,6 +5,7 @@ import type { AgentAdapter, InvokeRequest, InvokeResult } from '@agent-chat/adap
 import { parseMentions } from './mentions';
 import type { Store } from './store';
 import type { Triage } from './triage';
+import { isAgentDriven } from './types';
 import type { Conversation, HubEvent, Invocation, Member, Message } from './types';
 
 const HISTORY_REPLAY = 30;
@@ -54,7 +55,7 @@ type Execution =
   | { kind: 'timeout' | 'error' | 'aborted'; message: string };
 
 export type RetryRefusal =
-  | 'not_found' | 'stopped' | 'ask' | 'triage' | 'not_failed' | 'superseded'
+  | 'not_found' | 'stopped' | 'ask' | 'delegate' | 'triage' | 'not_failed' | 'superseded'
   | 'paused' | 'running' | 'pending' | 'unavailable' | 'capped';
 
 export class Scheduler {
@@ -72,7 +73,8 @@ export class Scheduler {
 
   onMessage(msg: Message): void {
     if (msg.kind !== 'normal') return;
-    if (this.deps.store.getConversation(msg.conversationId)?.kind === 'ask') return;
+    const conv = this.deps.store.getConversation(msg.conversationId);
+    if (conv && isAgentDriven(conv)) return;
     const st = this.state(msg.conversationId, msg.seq - 1);
     const sender = msg.senderId ? this.deps.store.getMember(msg.senderId) : null;
     if (sender?.kind === 'human') st.agentRounds = 0;
@@ -81,7 +83,8 @@ export class Scheduler {
   }
 
   kick(conversationId: string): void {
-    if (this.deps.store.getConversation(conversationId)?.kind === 'ask') return;
+    const conv = this.deps.store.getConversation(conversationId);
+    if (conv && isAgentDriven(conv)) return;
     const st = this.state(conversationId);
     if (!st.running) this.schedule(conversationId);
   }
@@ -106,7 +109,7 @@ export class Scheduler {
   resumeAll(): void {
     this.stopped = false;
     this.deps.emit({ type: 'stopped', stopped: false });
-    for (const c of this.deps.store.listConversations()) if (c.kind !== 'ask') this.kick(c.id);
+    for (const c of this.deps.store.listConversations()) if (!isAgentDriven(c)) this.kick(c.id);
   }
 
   /** With notifyCap:false this is a pure snapshot: no scheduler state or messages are created. */
@@ -117,6 +120,7 @@ export class Scheduler {
     const conv = this.deps.store.getConversation(inv.conversationId);
     const agent = this.deps.store.getMember(inv.memberId);
     if (!conv || !agent) return 'not_found';
+    if (conv.kind === 'delegate') return 'delegate';
     if (conv.kind === 'ask') return 'ask';
     if (inv.reason === 'triage') return 'triage';
     if (inv.endedAt === null || (inv.outcome !== 'timeout' && inv.outcome !== 'error')) return 'not_failed';
@@ -200,7 +204,7 @@ export class Scheduler {
     const st = this.state(conversationId);
     if (st.running || this.stopped) return;
     const conv = store.getConversation(conversationId);
-    if (!conv || conv.kind === 'ask' || conv.settings.paused) return;
+    if (!conv || isAgentDriven(conv) || conv.settings.paused) return;
     const startSeq = st.lastProcessedSeq;
     const startAgentRounds = st.agentRounds;
     const pending = store.listMessagesAfter(conversationId, st.lastProcessedSeq);

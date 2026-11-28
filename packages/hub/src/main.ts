@@ -16,6 +16,7 @@ import { AskService } from './ask';
 import { AvailabilityMonitor } from './availability';
 import { seed } from './bootstrap';
 import { ConfigStore } from './config';
+import { DelegateService } from './delegate';
 import { parsePort } from './env';
 import { openBrowser, webUrl } from './open';
 import { Scheduler } from './scheduler';
@@ -61,7 +62,6 @@ const monitor = new AvailabilityMonitor(adapterList, (e) => bus.emit(e));
 const availability = monitor.map;
 
 seed(store, adapterList);
-const interrupted = store.markUnfinishedInterrupted();
 
 const scheduler = new Scheduler({
   store,
@@ -88,8 +88,19 @@ const ask = new AskService({
   availabilityReason: (n) => availability.get(n)?.reason ?? '尚未检查',
   emit: (e) => bus.emit(e),
 });
+const delegate = new DelegateService({
+  store,
+  adapters,
+  isAvailable: (n) => availability.get(n)?.ok ?? false,
+  availabilityReason: (n) => availability.get(n)?.reason ?? '尚未检查',
+  isStopped: () => scheduler.isStopped(),
+  emit: (e) => bus.emit(e),
+  settings: () => ({ dailyCap: config.get().delegateDailyCap, timeoutMs: config.get().delegateTimeoutMs }),
+});
+const interruptedDelegates = delegate.markInterruptedOnStartup();
+const interrupted = store.markUnfinishedInterrupted();
 const app = buildServer({
-  store, scheduler, config, token: () => token, bus, availability, ask, refreshAvailability: () => monitor.refresh(),
+  store, scheduler, config, token: () => token, bus, availability, ask, delegate, refreshAvailability: () => monitor.refresh(),
   webRoot: resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist'),
 });
 
@@ -100,6 +111,7 @@ await app.listen({ port, host: '127.0.0.1' });
 console.log(`Agent Chat hub: http://127.0.0.1:${port}`);
 console.log(`数据目录: ${dataDir}`);
 console.log(`令牌保存在 macOS 钥匙串（服务名 ${KEYCHAIN_SERVICE}，账户名 ${KEYCHAIN_ACCOUNT}）`);
+if (interruptedDelegates > 0) console.log(`上次有 ${interruptedDelegates} 个委托未完成，已标记为中断。`); // agent-guard: allow no-stray-console-log startup notice for interrupted delegations
 if (interrupted > 0) console.log(`上次有 ${interrupted} 次唤起未完成，已标记为中断。`);
 for (const a of adapterList) {
   const s = availability.get(a.name)!;
@@ -117,6 +129,7 @@ const shutdown = async () => {
   shuttingDown = true;
   try {
     scheduler.stopAll();
+    delegate.stopAll();
     await app.close();
   } catch (err) {
     console.error('[shutdown] error while closing', err);

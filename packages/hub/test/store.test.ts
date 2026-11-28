@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChangeReport, RepoSnapshot } from '../src/git';
 import { Store } from '../src/store';
 import { DEFAULT_SETTINGS } from '../src/types';
 
@@ -38,6 +42,86 @@ describe('conversations', () => {
     const c = store.updateSettings(group, { paused: true, maxAgentRounds: 2 });
     expect(c.settings).toEqual({ ...DEFAULT_SETTINGS, paused: true, maxAgentRounds: 2 });
     expect(store.getConversation(group)!.settings.paused).toBe(true);
+  });
+});
+
+describe('delegations', () => {
+  const cwd = join(tmpdir(), 'repo', 'sub');
+  const repoRoot = join(cwd, '..');
+  const snapshot: RepoSnapshot = {
+    base: 'base', untracked: { 'notes.txt': 'hash' }, untrackedHashed: true,
+    head: 'head', branch: 'refs/heads/main', refs: 'refs/heads/main head',
+  };
+  const report: ChangeReport = {
+    diffStat: 'a.txt | 1 +', files: [{ path: 'a.txt', status: 'M' }], newUntracked: [],
+    changedUntracked: [], untrackedChecked: true, gitStateChanged: [],
+  };
+
+  it('stores the delegation, its two numbered rounds and the latest summary', () => {
+    const input = { fromId: a, toId: b, cwd, repoRoot, task: 'Add a test', title: '委托：Add a test' };
+    const c = store.createDelegation(input);
+    expect(c).toMatchObject({ kind: 'delegate', memberIds: [a, b], delegate: { fromId: a, toId: b, cwd, status: 'running', round: 0 } });
+    expect(store.getDelegation(c.id)).toEqual({
+      conversationId: c.id, fromId: a, toId: b, cwd, repoRoot, task: input.task, createdAt: c.createdAt,
+    });
+    const i1 = store.startInvocation(c.id, b, 'delegate');
+    const r1 = store.startRound(c.id, i1);
+    expect(r1).toMatchObject({ n: 1, status: 'running', invocationId: i1, snapshot: null, endedAt: null });
+    store.setRoundSnapshot(r1.id, snapshot);
+    store.finishRound(r1.id, { status: 'done', summary: 'round one', report });
+    expect(store.latestRound(c.id)).toMatchObject({
+      id: r1.id, n: 1, status: 'done', summary: 'round one', snapshot, report, endedAt: expect.any(Number),
+    });
+    const r2 = store.startRound(c.id, store.startInvocation(c.id, b, 'delegate'));
+    expect(r2.n).toBe(2);
+    store.finishRound(r2.id, { status: 'failed', error: 'round two' });
+    expect(store.latestRound(c.id)).toMatchObject({ id: r2.id, status: 'failed', error: 'round two' });
+    expect(store.listConversations().find((row) => row.id === c.id)?.delegate).toEqual({
+      fromId: a, toId: b, cwd, status: 'failed', round: 2,
+    });
+    expect(store.latestRound(group)).toBeNull();
+    expect(store.getConversation(group)).not.toHaveProperty('delegate');
+  });
+
+  it('interrupts running rounds and leaves completed rounds intact', () => {
+    const make = () => store.createDelegation({ fromId: a, toId: b, cwd, repoRoot, task: 'Task', title: 'Task' });
+    const running = make();
+    const done = make();
+    const i1 = store.startInvocation(running.id, b, 'delegate');
+    store.startRound(running.id, i1);
+    const i2 = store.startInvocation(done.id, b, 'delegate');
+    store.finishRound(store.startRound(done.id, i2).id, { status: 'done' });
+    store.finishInvocation(i2, 'replied');
+
+    expect(store.markRunningRoundsInterrupted()).toEqual([running.id]);
+    expect(store.latestRound(running.id)).toMatchObject({ status: 'interrupted', endedAt: expect.any(Number) });
+    expect(store.latestRound(done.id)?.status).toBe('done');
+    expect(store.markRunningRoundsInterrupted()).toEqual([]);
+  });
+
+  it('reopens a database with stored delegations', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentchat-store-'));
+    try {
+      const db = join(dir, 'chat.db');
+      const first = new Store(db);
+      const c = first.createDelegation({ fromId: a, toId: b, cwd, repoRoot, task: 'Task', title: 'Task' });
+      first.startRound(c.id, first.startInvocation(c.id, b, 'delegate'));
+      const second = new Store(db);
+      expect(second.getConversation(c.id)?.delegate).toEqual({ fromId: a, toId: b, cwd, status: 'running', round: 1 });
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it('counts invocations of one reason since a cutoff across conversations', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10);
+    store.startInvocation(group, a, 'delegate');
+    now.mockReturnValue(20);
+    store.startInvocation(group, a, 'round');
+    store.startInvocation(group, a, 'delegate');
+    const c = store.createDelegation({ fromId: a, toId: b, cwd, repoRoot, task: 'Task', title: 'Task' });
+    store.startInvocation(c.id, b, 'delegate');
+    expect(store.countInvocationsByReasonSince('delegate', 20)).toBe(2);
   });
 });
 

@@ -23,7 +23,7 @@ export interface AskDeps {
   emit?: (e: HubEvent) => void;
 }
 
-const MAX_QUESTION = 20000;
+export const MAX_QUESTION = 20000;
 
 export class AskService {
   constructor(private readonly deps: AskDeps) {}

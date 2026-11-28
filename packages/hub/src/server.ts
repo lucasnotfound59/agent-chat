@@ -1,5 +1,5 @@
 import Fastify from 'fastify';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import websocket from '@fastify/websocket';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -8,6 +8,7 @@ import type { Availability } from '@agent-chat/adapters';
 import { AskError } from './ask';
 import type { AskErrorCode, AskService } from './ask';
 import type { ConfigStore } from './config';
+import { DelegateError, type DelegateErrorCode, type DelegateService, type DelegateView } from './delegate';
 import { parseMentions } from './mentions';
 import type { Scheduler } from './scheduler';
 import type { Store } from './store';
@@ -39,6 +40,7 @@ export interface ServerDeps {
   bus: Bus;
   availability: Map<string, Availability>;
   ask: AskService;
+  delegate: DelegateService;
   /** Re-checks every adapter (the hub's AvailabilityMonitor.refresh). */
   refreshAvailability: () => Promise<void>;
   /** Directory of the built web UI (packages/web/dist); omitted in tests that do not need it. */
@@ -54,6 +56,25 @@ const ASK_STATUS: Record<AskErrorCode, number> = {
   failed: 502,
   aborted: 499,
 };
+
+const DELEGATE_STATUS: Record<DelegateErrorCode, number> = {
+  bad_request: 400,
+  not_found: 404,
+  forbidden: 403,
+  unavailable: 409,
+  busy: 409,
+  stopped: 503,
+  capped: 429,
+};
+
+async function delegateResponse(reply: FastifyReply, action: () => Promise<DelegateView>) {
+  try {
+    return await action();
+  } catch (err) {
+    if (!(err instanceof DelegateError)) throw err;
+    return reply.code(DELEGATE_STATUS[err.code]).send({ error: err.message, code: err.code });
+  }
+}
 
 const UPLOAD_FILE = /^([^/\\]+)\/[0-9a-f-]{36}-[^/\\]+$/;
 const ALLOWED_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -85,7 +106,7 @@ function cleanSettings(input: Record<string, unknown>): Partial<Settings> {
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
-  const { store, scheduler, config, bus, availability, ask } = deps;
+  const { store, scheduler, config, bus, availability, ask, delegate } = deps;
   const app = Fastify({ bodyLimit: 50 * 1024 * 1024 });
   const attachmentsRoot = join(config.dataDir, 'attachments');
   const me = () => store.listMembers().find((m) => m.kind === 'human')!;
@@ -181,8 +202,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         ...invocation,
         retryReason: scheduler.retryRefusal(invocation, { notifyCap: false }),
       })),
-      dailyUsed: scheduler.dailyUsage(conversation.id),
-      dailyCap: conversation.settings.dailyInvocationCap,
+      dailyUsed: conversation.kind === 'delegate' ? delegate.dailyUsage() : scheduler.dailyUsage(conversation.id),
+      dailyCap: conversation.kind === 'delegate' ? config.get().delegateDailyCap : conversation.settings.dailyInvocationCap,
     };
   });
 
@@ -221,6 +242,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     async (req, reply) => {
       const conv = store.getConversation(req.params.id);
       if (!conv) return reply.code(404).send({ error: 'unknown conversation' });
+      if (conv.kind === 'delegate') {
+        return reply.code(400).send({ error: '委托会话由发起委托的 agent 驱动，不能在这里发消息' });
+      }
       const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
       const attachments = (Array.isArray(req.body?.attachments) ? req.body.attachments : []).filter(
         (a) => typeof a?.name === 'string' && typeof a?.file === 'string' && validAttachment(conv.id, a.file),
@@ -311,6 +335,29 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
   });
 
+  app.post<{ Body: Parameters<DelegateService['start']>[0] }>('/api/delegate', async (req, reply) =>
+    delegateResponse(reply, () => delegate.start(req.body ?? { as: '', cwd: '', task: '' })),
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { wait?: string } }>('/api/delegate/:id', async (req, reply) => {
+    const wait = Math.min(40, Math.max(0, Number(req.query.wait) || 0));
+    return delegateResponse(reply, () => delegate.status(req.params.id, wait * 1000));
+  });
+
+  app.post<{ Params: { id: string }; Body: Parameters<DelegateService['reply']>[1] }>(
+    '/api/delegate/:id/reply',
+    async (req, reply) => delegateResponse(reply, () => delegate.reply(req.params.id, req.body ?? { as: '', message: '' })),
+  );
+
+  app.post<{ Params: { id: string }; Body: { as?: string } }>('/api/delegate/:id/cancel', async (req, reply) => {
+    const as = req.body?.as;
+    return delegateResponse(reply, () => {
+      if (as !== undefined && typeof as !== 'string') throw new DelegateError('bad_request', '委托发起者必须是字符串');
+      // The web UI omits as. Any holder of the shared local token can use this human cancellation path.
+      return delegate.cancel(req.params.id, as ?? null);
+    });
+  });
+
   app.post('/api/availability/refresh', async () => {
     await deps.refreshAvailability();
     return Object.fromEntries(availability);
@@ -318,6 +365,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.post('/api/stop', async () => {
     scheduler.stopAll();
+    delegate.stopAll();
     return { stopped: true };
   });
 

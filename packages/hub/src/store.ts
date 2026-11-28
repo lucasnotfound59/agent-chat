@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import type { ChangeReport, RepoSnapshot } from './git';
 import { DEFAULT_SETTINGS } from './types';
-import type { Attachment, Conversation, Invocation, Member, MemberKind, Message, Outcome, Settings } from './types';
+import type { Attachment, Conversation, Delegation, DelegateRound, DelegateStatus, Invocation, Member, MemberKind, Message, Outcome, Settings } from './types';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS members (
@@ -26,6 +27,15 @@ CREATE TABLE IF NOT EXISTS invocations (
 CREATE INDEX IF NOT EXISTS invocations_conv ON invocations (conversation_id);
 CREATE INDEX IF NOT EXISTS invocations_member ON invocations (conversation_id, member_id) WHERE reason != 'triage';
 CREATE INDEX IF NOT EXISTS invocations_day ON invocations (conversation_id, started_at);
+CREATE INDEX IF NOT EXISTS invocations_reason_day ON invocations (reason, started_at);
+CREATE TABLE IF NOT EXISTS delegations (
+  conversation_id TEXT PRIMARY KEY, from_id TEXT NOT NULL, to_id TEXT NOT NULL,
+  cwd TEXT NOT NULL, repo_root TEXT NOT NULL, task TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS delegate_rounds (
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, n INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+  status TEXT NOT NULL, snapshot TEXT, started_at INTEGER NOT NULL, ended_at INTEGER,
+  summary TEXT, report TEXT, error TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS delegate_rounds_conv ON delegate_rounds (conversation_id, n);
 `;
 
 type Row = Record<string, any>;
@@ -40,6 +50,30 @@ const toInvocation = (r: Row): Invocation => ({
   startedAt: Number(r.started_at),
   endedAt: r.ended_at == null ? null : Number(r.ended_at),
   outcome: r.outcome ?? null,
+});
+
+const toDelegation = (r: Row): Delegation => ({
+  conversationId: r.conversation_id,
+  fromId: r.from_id,
+  toId: r.to_id,
+  cwd: r.cwd,
+  repoRoot: r.repo_root,
+  task: r.task,
+  createdAt: Number(r.created_at),
+});
+
+const toDelegateRound = (r: Row): DelegateRound => ({
+  id: r.id,
+  conversationId: r.conversation_id,
+  n: Number(r.n),
+  invocationId: r.invocation_id,
+  status: r.status,
+  snapshot: r.snapshot === null ? null : JSON.parse(r.snapshot),
+  startedAt: Number(r.started_at),
+  endedAt: r.ended_at === null ? null : Number(r.ended_at),
+  summary: r.summary,
+  report: r.report === null ? null : JSON.parse(r.report),
+  error: r.error,
 });
 
 const toMessage = (r: Row): Message => ({
@@ -66,6 +100,20 @@ export class Store {
     const cols = this.db.prepare('PRAGMA table_info(conversations)').all().map((c: Row) => c.name as string);
     for (const col of ['ask_from', 'ask_to']) {
       if (!cols.includes(col)) this.db.exec(`ALTER TABLE conversations ADD COLUMN ${col} TEXT`);
+    }
+  }
+
+  /** Runs synchronous writes atomically. Savepoints also allow a caller to compose transactions. */
+  transaction<T>(write: () => T): T {
+    this.db.exec('SAVEPOINT store_write');
+    try {
+      const result = write();
+      this.db.exec('RELEASE store_write');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK TO store_write');
+      this.db.exec('RELEASE store_write');
+      throw err;
     }
   }
 
@@ -97,7 +145,7 @@ export class Store {
   }
 
   createConversation(input: {
-    kind: 'dm' | 'group' | 'ask';
+    kind: Conversation['kind'];
     title: string;
     memberIds: string[];
     settings?: Partial<Settings>;
@@ -127,7 +175,7 @@ export class Store {
       .prepare('SELECT member_id FROM conversation_members WHERE conversation_id = ?')
       .all(r.id)
       .map((x: Row) => x.member_id as string);
-    return {
+    const conversation: Conversation = {
       id: r.id,
       kind: r.kind,
       title: r.title,
@@ -135,6 +183,19 @@ export class Store {
       memberIds,
       createdAt: Number(r.created_at),
     };
+    const delegation = conversation.kind === 'delegate' ? this.getDelegation(conversation.id) : null;
+    if (delegation) {
+      const round = this.db.prepare('SELECT n, status FROM delegate_rounds WHERE conversation_id = ? ORDER BY n DESC LIMIT 1')
+        .get(conversation.id);
+      conversation.delegate = {
+        fromId: delegation.fromId,
+        toId: delegation.toId,
+        cwd: delegation.cwd,
+        status: (round?.status as DelegateStatus | undefined) ?? 'running',
+        round: Number(round?.n ?? 0),
+      };
+    }
+    return conversation;
   }
 
   listConversations(): Conversation[] {
@@ -160,6 +221,57 @@ export class Store {
   askTarget(conversationId: string): string | null {
     const r = this.db.prepare("SELECT ask_to FROM conversations WHERE id = ? AND kind = 'ask'").get(conversationId);
     return (r?.ask_to as string | null | undefined) ?? null;
+  }
+
+  createDelegation(input: Omit<Delegation, 'conversationId' | 'createdAt'> & { title: string }): Conversation {
+    const { fromId, toId, cwd, repoRoot, task, title } = input;
+    return this.transaction(() => {
+      const c = this.createConversation({ kind: 'delegate', title, memberIds: [fromId, toId] });
+      this.db.prepare('INSERT INTO delegations (conversation_id, from_id, to_id, cwd, repo_root, task, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(c.id, fromId, toId, cwd, repoRoot, task, c.createdAt);
+      return { ...c, delegate: { fromId, toId, cwd, status: 'running', round: 0 } };
+    });
+  }
+
+  getDelegation(conversationId: string): Delegation | null {
+    const row = this.db.prepare('SELECT * FROM delegations WHERE conversation_id = ?').get(conversationId);
+    return row ? toDelegation(row) : null;
+  }
+
+  startRound(conversationId: string, invocationId: string): DelegateRound {
+    const n = this.db.prepare('SELECT COALESCE(MAX(n), 0) + 1 AS next FROM delegate_rounds WHERE conversation_id = ?')
+      .get(conversationId)?.next;
+    const round: DelegateRound = {
+      id: randomUUID(), conversationId, n: Number(n), invocationId, status: 'running',
+      snapshot: null, startedAt: Date.now(), endedAt: null, summary: null, report: null, error: null,
+    };
+    this.db.prepare('INSERT INTO delegate_rounds (id, conversation_id, n, invocation_id, status, started_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(round.id, conversationId, round.n, invocationId, round.status, round.startedAt);
+    return round;
+  }
+
+  setRoundSnapshot(roundId: string, snap: RepoSnapshot): void {
+    this.db.prepare('UPDATE delegate_rounds SET snapshot = ? WHERE id = ?').run(JSON.stringify(snap), roundId);
+  }
+
+  finishRound(roundId: string, patch: { status: DelegateStatus; summary?: string; report?: ChangeReport; error?: string }): void {
+    this.db.prepare('UPDATE delegate_rounds SET status = ?, ended_at = ?, summary = ?, report = ?, error = ? WHERE id = ?')
+      .run(patch.status, Date.now(), patch.summary ?? null, patch.report ? JSON.stringify(patch.report) : null, patch.error ?? null, roundId);
+  }
+
+  latestRound(conversationId: string): DelegateRound | null {
+    const row = this.db.prepare('SELECT * FROM delegate_rounds WHERE conversation_id = ? ORDER BY n DESC LIMIT 1').get(conversationId);
+    return row ? toDelegateRound(row) : null;
+  }
+
+  markRunningRoundsInterrupted(): string[] {
+    return this.transaction(() => {
+      const rows = this.db.prepare(
+        "UPDATE delegate_rounds SET status = 'interrupted', ended_at = ? WHERE status = 'running' RETURNING conversation_id, invocation_id",
+      ).all(Date.now());
+      for (const row of rows) this.finishInvocation(row.invocation_id as string, 'interrupted');
+      return [...new Set(rows.map((row) => row.conversation_id as string))];
+    });
   }
 
   updateSettings(id: string, patch: Partial<Settings>, title?: string): Conversation {
@@ -313,6 +425,11 @@ export class Store {
       .prepare('SELECT COUNT(*) AS n FROM invocations WHERE conversation_id = ? AND started_at >= ?')
       .get(conversationId, sinceMs);
     return Number(r?.n ?? 0);
+  }
+
+  countInvocationsByReasonSince(reason: string, sinceMs: number): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM invocations WHERE reason = ? AND started_at >= ?').get(reason, sinceMs);
+    return Number(row?.n ?? 0);
   }
 
   markUnfinishedInterrupted(): number {

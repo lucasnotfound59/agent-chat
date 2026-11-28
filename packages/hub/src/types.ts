@@ -1,4 +1,5 @@
 import type { Availability } from '@agent-chat/adapters';
+import type { ChangeReport, RepoSnapshot } from './git';
 
 export type MemberKind = 'human' | 'agent';
 
@@ -28,11 +29,50 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export interface Conversation {
   id: string;
-  kind: 'dm' | 'group' | 'ask';
+  kind: 'dm' | 'group' | 'ask' | 'delegate';
   title: string;
   settings: Settings;
   memberIds: string[];
   createdAt: number;
+  delegate?: DelegateSummary;
+}
+
+export function isAgentDriven(c: Conversation): boolean {
+  return c.kind === 'ask' || c.kind === 'delegate';
+}
+
+export type DelegateStatus = 'running' | 'done' | 'failed' | 'timeout' | 'cancelled' | 'interrupted';
+
+export interface DelegateSummary {
+  fromId: string;
+  toId: string;
+  cwd: string;
+  status: DelegateStatus;
+  round: number;
+}
+
+export interface Delegation {
+  conversationId: string;
+  fromId: string;
+  toId: string;
+  cwd: string;
+  repoRoot: string;
+  task: string;
+  createdAt: number;
+}
+
+export interface DelegateRound {
+  id: string;
+  conversationId: string;
+  n: number;
+  invocationId: string;
+  status: DelegateStatus;
+  snapshot: RepoSnapshot | null;
+  startedAt: number;
+  endedAt: number | null;
+  summary: string | null;
+  report: ChangeReport | null;
+  error: string | null;
 }
 
 export interface Attachment {

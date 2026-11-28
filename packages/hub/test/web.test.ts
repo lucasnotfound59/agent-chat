@@ -6,6 +6,7 @@ import { FakeAdapter } from '@agent-chat/adapters';
 import { AskService } from '../src/ask';
 import { seed } from '../src/bootstrap';
 import { ConfigStore } from '../src/config';
+import { DelegateService } from '../src/delegate';
 import { Scheduler } from '../src/scheduler';
 import { Bus, buildServer } from '../src/server';
 import { Store } from '../src/store';
@@ -14,25 +15,33 @@ function makeApp(webRoot?: string) {
   const store = new Store(':memory:');
   const dataDir = mkdtempSync(join(tmpdir(), 'agentchat-web-'));
   const fa = new FakeAdapter('fake-a', 'A');
+  const adapters = new Map([[fa.name, fa]]);
   seed(store, [fa]);
   const bus = new Bus();
   const scheduler = new Scheduler({
     store,
-    adapters: new Map([[fa.name, fa]]),
+    adapters,
     triage: () => null,
     emit: (e) => bus.emit(e),
     dataDir,
     isAvailable: () => true,
   });
   const ask = new AskService({ store, scheduler, isAvailable: () => true, availabilityReason: () => undefined, emit: (e) => bus.emit(e) });
+  const config = new ConfigStore(dataDir);
+  const delegate = new DelegateService({
+    store, adapters, isAvailable: () => true, availabilityReason: () => '',
+    isStopped: () => scheduler.isStopped(), emit: (e) => bus.emit(e),
+    settings: () => ({ dailyCap: config.get().delegateDailyCap, timeoutMs: config.get().delegateTimeoutMs }),
+  });
   return buildServer({
     store,
     scheduler,
-    config: new ConfigStore(dataDir),
+    config,
     token: () => 'tok',
     bus,
     availability: new Map([['fake-a', { ok: true }]]),
     ask,
+    delegate,
     refreshAvailability: async () => {},
     webRoot,
   });

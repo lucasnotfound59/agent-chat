@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -8,6 +9,7 @@ import WebSocket from 'ws';
 import { FakeAdapter } from '@agent-chat/adapters';
 import { seed } from '../src/bootstrap';
 import { ConfigStore } from '../src/config';
+import { DelegateError, DelegateService, type DelegateErrorCode } from '../src/delegate';
 import { MemoryTokenStore, ensureToken } from '../src/tokenStore';
 import { Scheduler } from '../src/scheduler';
 import { Bus, buildServer } from '../src/server';
@@ -20,6 +22,7 @@ let app: FastifyInstance;
 let bus: Bus;
 let store: Store;
 let config: ConfigStore;
+let delegate: DelegateService;
 let tokenStore: MemoryTokenStore;
 let token: string;
 let fa: FakeAdapter;
@@ -54,12 +57,10 @@ beforeEach(() => {
     ['fake-a', { ok: true }],
     ['fake-b', { ok: false, reason: '未登录' }],
   ]);
+  const adapters = new Map([[fa.name, fa], [fb.name, fb]]);
   const scheduler = new Scheduler({
     store,
-    adapters: new Map([
-      [fa.name, fa],
-      [fb.name, fb],
-    ]),
+    adapters,
     triage: () => null,
     emit: (e) => bus.emit(e),
     dataDir,
@@ -72,6 +73,14 @@ beforeEach(() => {
     availabilityReason: (n) => availability.get(n)?.reason,
     emit: (e) => bus.emit(e),
   });
+  delegate = new DelegateService({
+    store, adapters,
+    isAvailable: (n) => availability.get(n)?.ok ?? false,
+    availabilityReason: (n) => availability.get(n)?.reason ?? '尚未检查',
+    isStopped: () => scheduler.isStopped(),
+    settings: () => ({ dailyCap: config.get().delegateDailyCap, timeoutMs: config.get().delegateTimeoutMs }),
+    emit: (e) => bus.emit(e),
+  });
   app = buildServer({
     store,
     scheduler,
@@ -80,6 +89,7 @@ beforeEach(() => {
     bus,
     availability,
     ask,
+    delegate,
     refreshAvailability: async () => {
       refreshCalls++;
     },
@@ -88,11 +98,118 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  delegate.stopAll();
+  await Promise.all(store.listConversations()
+    .filter((c) => c.delegate?.status === 'running' && c.delegate.round > 0)
+    .map((c) => delegate.status(c.id, 5000)));
   await app.close();
   vi.restoreAllMocks();
 });
 
 const state = async () => (await app.inject({ method: 'GET', url: '/api/state', headers: auth })).json();
+
+describe('delegate routes', () => {
+  let cwd: string;
+
+  beforeEach(() => {
+    cwd = join(dataDir, 'delegate-repo');
+    mkdirSync(cwd);
+    execFileSync('git', ['-C', cwd, 'init', '-q']);
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--allow-empty', '-qm', 'initial']);
+    fa.delegateHandler = async (req) => {
+      writeFileSync(join(req.cwd, 'delegated.txt'), req.text);
+      return { text: 'completed task', harnessSessionId: 's1' };
+    };
+  });
+
+  const url = (id: string, suffix = '') => `/api/delegate/${id}${suffix}`;
+  const start = () => app.inject({
+    method: 'POST', url: '/api/delegate', headers: auth, payload: { as: 'fake-b', cwd, task: 'Add a file' },
+  });
+
+  it('requires the bearer token on all four routes', async () => {
+    for (const [method, path] of [
+      ['POST', '/api/delegate'], ['GET', url('id')], ['POST', url('id', '/reply')], ['POST', url('id', '/cancel')],
+    ] as const) {
+      const response = await app.inject({ method, url: path });
+      expect(response.statusCode).toBe(401);
+    }
+  });
+
+  it('starts a round and returns its finished report to a polling request', async () => {
+    const started = await start();
+    expect(started.statusCode).toBe(200);
+    expect(started.json()).toMatchObject({ id: expect.any(String), status: 'running' });
+    const id = started.json().id;
+    const done = await app.inject({ method: 'GET', url: url(id, '?wait=1'), headers: auth });
+    expect(done.statusCode).toBe(200);
+    expect(done.json()).toMatchObject({ id, status: 'done', summary: 'completed task', report: { newUntracked: ['delegated.txt'] } });
+    const status = vi.spyOn(delegate, 'status');
+    expect((await app.inject({ method: 'GET', url: url(id, '?wait=999'), headers: auth })).statusCode).toBe(200);
+    expect(status).toHaveBeenCalledWith(id, 40_000);
+  });
+
+  it('returns a running follow-up and allows cancellation with no as field', async () => {
+    const { id } = (await start()).json();
+    await delegate.status(id, 1000);
+    fa.delegateHandler = () => new Promise(() => {});
+    const reply = await app.inject({
+      method: 'POST', url: url(id, '/reply'), headers: auth, payload: { as: 'fake-b', message: 'Follow up' },
+    });
+    expect(reply.statusCode).toBe(200);
+    expect(reply.json()).toMatchObject({ round: 2, status: 'running' });
+    const invalidCancel = await app.inject({
+      method: 'POST', url: url(id, '/cancel'), headers: auth, payload: { as: null },
+    });
+    expect(invalidCancel.statusCode).toBe(400);
+    const cancel = await app.inject({ method: 'POST', url: url(id, '/cancel'), headers: auth, payload: {} });
+    expect(cancel.statusCode).toBe(200);
+    expect(cancel.json()).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number) });
+  });
+
+  const errors: [DelegateErrorCode, number][] = [
+    ['bad_request', 400], ['not_found', 404], ['forbidden', 403], ['unavailable', 409],
+    ['busy', 409], ['stopped', 503], ['capped', 429],
+  ];
+  it.each(errors)('maps %s to HTTP %i with the hub message', async (code, status) => {
+    vi.spyOn(delegate, 'start').mockRejectedValueOnce(new DelegateError(code, '委托请求被拒绝'));
+    const result = await start();
+    expect(result.statusCode).toBe(status);
+    expect(result.json()).toEqual({ code, error: '委托请求被拒绝' });
+  });
+
+  it('cancels running delegations on global stop', async () => {
+    fa.delegateHandler = () => new Promise(() => {});
+    const { id } = (await start()).json();
+    await vi.waitFor(() => expect(fa.delegateCalls).toHaveLength(1));
+    expect((await app.inject({ method: 'POST', url: '/api/stop', headers: auth })).json()).toEqual({ stopped: true });
+    const status = await app.inject({ method: 'GET', url: url(id, '?wait=1'), headers: auth });
+    expect(status.json()).toMatchObject({ status: 'cancelled' });
+    expect(fa.delegateCalls[0].signal.aborted).toBe(true);
+    expect((await start()).statusCode).toBe(503);
+  });
+
+  it('shows the shared delegate cap and usage in invocation history', async () => {
+    config.update({ delegateDailyCap: 2 });
+    const { id } = (await start()).json();
+    await delegate.status(id, 1000);
+    const other = (await start()).json();
+    await delegate.status(other.id, 1000);
+    const history = await app.inject({ method: 'GET', url: `/api/conversations/${id}/invocations`, headers: auth });
+    expect(history.json()).toMatchObject({ dailyUsed: 2, dailyCap: 2, items: [{ reason: 'delegate', retryReason: 'delegate' }] });
+  });
+});
+
+it('refuses human messages in a delegation without storing them', async () => {
+  const [, a, b] = store.listMembers();
+  const c = store.createDelegation({ fromId: b.id, toId: a.id, cwd: dataDir, repoRoot: dataDir, task: 'Task', title: 'Task' });
+  const result = await app.inject({
+    method: 'POST', url: `/api/conversations/${c.id}/messages`, headers: auth, payload: { body: 'add this' },
+  });
+  expect(result.statusCode).toBe(400);
+  expect(result.json()).toEqual({ error: '委托会话由发起委托的 agent 驱动，不能在这里发消息' });
+  expect(store.listMessages(c.id)).toEqual([]);
+});
 
 describe('seed', () => {
   it('creates the human, one agent per adapter and their private chats, once', () => {
