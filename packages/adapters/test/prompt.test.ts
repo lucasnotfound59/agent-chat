@@ -1,6 +1,7 @@
+import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { buildPrompt, toResult, PASS_TOKEN, FakeAdapter, AdapterError } from '../src/index';
-import type { InvokeRequest } from '../src/index';
+import { buildDelegatePrompt, buildPrompt, toResult, PASS_TOKEN, FakeAdapter, AdapterError } from '../src/index';
+import type { DelegateRequest, InvokeRequest } from '../src/index';
 
 const base: InvokeRequest = {
   conversationId: 'c1',
@@ -32,6 +33,29 @@ describe('buildPrompt', () => {
     const p = buildPrompt({ ...base, isGroup: false });
     expect(p).toContain('a private chat');
     expect(p).not.toContain(PASS_TOKEN);
+  });
+});
+
+describe('buildDelegatePrompt', () => {
+  const req: DelegateRequest = {
+    kind: 'task', callerName: 'Caller', text: 'Add a test.\nKeep this line as-is. ',
+    originalTask: null, cwd: tmpdir(), harnessSessionId: null, signal: new AbortController().signal, timeoutMs: 1000,
+  };
+
+  it('frames the verbatim task in English with git boundaries and a summary request', () => {
+    const prompt = buildDelegatePrompt(req);
+    for (const phrase of ['Caller', 'Do not commit', 'push', 'branch', 'summary']) {
+      expect(prompt).toContain(phrase);
+    }
+    expect(prompt.endsWith('Task:\n' + req.text)).toBe(true);
+    expect(prompt).not.toMatch(/[　-鿿]/);
+  });
+
+  it('includes the original task and context when a follow-up needs a fresh session', () => {
+    const prompt = buildDelegatePrompt({ ...req, kind: 'followup', originalTask: 'T0' });
+    expect(prompt).toContain('An earlier attempt at this task was cut off before it finished; the working tree may contain partial changes from it.');
+    expect(prompt).toContain('Original task:\nT0');
+    expect(prompt.endsWith('Follow-up from Caller:\n' + req.text)).toBe(true);
   });
 });
 

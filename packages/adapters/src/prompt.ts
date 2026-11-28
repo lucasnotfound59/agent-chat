@@ -1,5 +1,5 @@
 import { AdapterError } from './types';
-import type { InvokeRequest, InvokeResult } from './types';
+import type { DelegateRequest, InvokeRequest, InvokeResult } from './types';
 
 export const PASS_TOKEN = '[[PASS]]';
 
@@ -30,4 +30,25 @@ export function toResult(text: string, harnessSessionId: string, isGroup: boolea
   if (!body) throw new AdapterError('crashed', 'agent returned empty text');
   if (isGroup && body === PASS_TOKEN) return { kind: 'silent', harnessSessionId };
   return { kind: 'reply', body, harnessSessionId };
+}
+
+export function buildDelegatePrompt(req: DelegateRequest): string {
+  const parts = [
+    `[Agent Chat] Agent "${req.callerName}" has delegated a coding task to you through Agent Chat.`,
+    'Work directly in the current directory, which is a git repository.',
+    'Do not commit, push, create or switch branches, or rewrite git history; leave all changes uncommitted for the caller to review.',
+    "Run the project's relevant tests or checks when practical.",
+    'Finish with a concise summary: what you changed, how you verified it, and anything left undone.',
+    '',
+  ];
+  if (req.originalTask !== null) {
+    parts.push(
+      'An earlier attempt at this task was cut off before it finished; the working tree may contain partial changes from it.',
+      'Original task:',
+      req.originalTask,
+      '',
+    );
+  }
+  parts.push(req.kind === 'task' ? 'Task:' : `Follow-up from ${req.callerName}:`, req.text);
+  return parts.join('\n');
 }

@@ -1,4 +1,5 @@
-import type { AgentAdapter, Availability, CompleteRequest, InvokeRequest, InvokeResult } from './types';
+import { AdapterError } from './types';
+import type { AgentAdapter, Availability, CompleteRequest, DelegateRequest, DelegateResult, InvokeRequest, InvokeResult } from './types';
 
 export class FakeAdapter implements AgentAdapter {
   readonly defaultBio = 'fake agent for tests';
@@ -7,6 +8,8 @@ export class FakeAdapter implements AgentAdapter {
   handler: (req: InvokeRequest) => Promise<InvokeResult>;
   completeCalls: CompleteRequest[] = [];
   completeHandler: (req: CompleteRequest) => Promise<string> = async () => '{"speakers":[]}';
+  delegateCalls: DelegateRequest[] = [];
+  delegateHandler?: (req: DelegateRequest) => Promise<DelegateResult>;
 
   constructor(public readonly name: string, public readonly displayName: string) {
     this.handler = async () => ({
@@ -28,5 +31,15 @@ export class FakeAdapter implements AgentAdapter {
   async complete(req: CompleteRequest): Promise<string> {
     this.completeCalls.push(req);
     return this.completeHandler(req);
+  }
+
+  get canDelegate(): boolean {
+    return this.delegateHandler !== undefined;
+  }
+
+  async delegate(req: DelegateRequest): Promise<DelegateResult> {
+    if (!this.delegateHandler) throw new AdapterError('unavailable', 'No delegate handler is configured');
+    this.delegateCalls.push(req);
+    return this.delegateHandler(req);
   }
 }

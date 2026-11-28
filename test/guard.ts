@@ -24,6 +24,8 @@ for (const name of ['codex', 'claude', 'opencode', 'dsh', 'security', 'open']) {
 process.env.HOME = root;
 process.env.XDG_CONFIG_HOME = join(root, '.config');
 process.env.CODEX_HOME = join(root, '.codex');
+delete process.env.AGENTCHAT_CODEX_BIN;
+delete process.env.AGENTCHAT_AS;
 process.env.PATH = [shimDir, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)].join(delimiter);
 
 afterAll(() => {

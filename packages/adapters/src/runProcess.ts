@@ -9,6 +9,8 @@ export interface RunOptions {
   signal: AbortSignal;
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
+  /** Write-capable runs stop the group before their caller inspects the working tree. */
+  killImmediately?: boolean;
 }
 
 export interface RunResult {
@@ -69,6 +71,10 @@ export function runProcess(o: RunOptions): Promise<RunResult> {
       }
     };
     const kill = () => {
+      if (o.killImmediately) {
+        signalGroup('SIGKILL');
+        return;
+      }
       signalGroup('SIGTERM');
       killTimer = setTimeout(() => signalGroup('SIGKILL'), 2000);
       killTimer.unref();

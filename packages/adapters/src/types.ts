@@ -28,6 +28,23 @@ export interface CompleteRequest {
   timeoutMs: number;
 }
 
+export interface DelegateRequest {
+  kind: 'task' | 'followup';
+  callerName: string;
+  text: string;
+  /** The original task when a follow-up starts a fresh session. */
+  originalTask: string | null;
+  cwd: string;
+  harnessSessionId: string | null;
+  signal: AbortSignal;
+  timeoutMs: number;
+}
+
+export interface DelegateResult {
+  text: string;
+  harnessSessionId: string;
+}
+
 /** The only parts of a request the argument builders depend on. */
 export type ArgsRequest = Pick<InvokeRequest, 'workdir' | 'harnessSessionId'>;
 
@@ -49,6 +66,7 @@ export interface AgentAdapter {
   invoke(req: InvokeRequest): Promise<InvokeResult>;
   /** One-shot raw prompt in a fresh session; returns trimmed non-empty text or throws AdapterError('crashed'). */
   complete(req: CompleteRequest): Promise<string>;
+  delegate?(req: DelegateRequest): Promise<DelegateResult>;
 }
 
 export type AdapterErrorCode = 'timeout' | 'aborted' | 'crashed' | 'unavailable';
