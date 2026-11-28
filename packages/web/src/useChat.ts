@@ -47,7 +47,7 @@ export function useChat(token: string) {
   }, [setConnection, unauthorized]);
 
   /** Only the newest attempt for an operation may replace its result or failure. */
-  const runOperation = useCallback(async <T,>(key: string, request: () => Promise<T>, apply: (result: T) => void, target?: boolean) => {
+  const runOperation = useCallback(async <T,>(key: string, request: () => Promise<T>, apply?: (result: T) => void, target?: boolean) => {
     if (connectionRef.current === 'unauthorized') return false;
     const requestId = (requestIds.current[key] ?? 0) + 1;
     requestIds.current[key] = requestId;
@@ -57,7 +57,7 @@ export function useChat(token: string) {
       const result = await request();
       if (!isCurrent()) return false;
       reachable();
-      apply(result);
+      apply?.(result);
       setOperations((current) => ({ ...current, [key]: { loading: false, error: null, target } }));
       return true;
     } catch (e) {
@@ -82,7 +82,13 @@ export function useChat(token: string) {
 
   // State and message loading have separate feedback, so either can be retried on its own.
   const resync = useCallback(async () => {
-    const loaded = await runOperation('sync', api.state, (fresh) => dispatch({ type: 'state', state: fresh }));
+    const before = { ...conversationEvents.current };
+    const loaded = await runOperation('sync', api.state, (fresh) => {
+      const updatedDelegates = new Set(Object.keys(conversationEvents.current).filter(
+        (id) => conversationEvents.current[id] !== before[id],
+      ));
+      dispatch({ type: 'state', state: fresh, updatedDelegates });
+    });
     const id = activeRef.current;
     if (loaded && id) await loadLatest(id);
   }, [api, loadLatest, runOperation]);
@@ -217,6 +223,10 @@ export function useChat(token: string) {
     }, stop);
   }, [api, runOperation]);
 
+  const cancelDelegation = useCallback(async (id: string) => {
+    await runOperation(`cancelDelegation:${id}`, () => api.cancelDelegation(id));
+  }, [api, runOperation]);
+
   const refreshAvailability = useCallback(async () => {
     await runOperation('availability', api.refreshAvailability, (all) => {
       for (const [adapter, availability] of Object.entries(all)) {
@@ -238,6 +248,7 @@ export function useChat(token: string) {
     retryInvocation,
     createGroup,
     togglePause,
+    cancelDelegation,
     stop: () => setStopped(true),
     resume: () => setStopped(false),
     retryStop: () => operations.stopped?.target === undefined ? Promise.resolve() : setStopped(operations.stopped.target),
@@ -252,5 +263,6 @@ export function useChat(token: string) {
     availabilityStatus: operations.availability,
     messageStatus: activeId ? operations[`messages:${activeId}`] : undefined,
     pauseStatus: activeId ? operations[`pause:${activeId}`] : undefined,
+    cancelDelegationStatus: activeId ? operations[`cancelDelegation:${activeId}`] : undefined,
   };
 }

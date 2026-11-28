@@ -27,6 +27,19 @@ describe('createApi', () => {
     expect(f.calls[0].url).toBe('/api/conversations/c1/messages?limit=50&beforeSeq=42');
   });
 
+  it('posts an empty authenticated JSON object to cancel a delegation', async () => {
+    const f = fakeFetch(200, { id: 'd /1', status: 'cancelled' });
+    await expect(createApi('tok', f.impl).cancelDelegation('d /1')).resolves.toBeUndefined();
+    expect(f.calls).toEqual([{
+      url: '/api/delegate/d%20%2F1/cancel',
+      init: expect.objectContaining({
+        method: 'POST',
+        body: '{}',
+        headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+      }),
+    }]);
+  });
+
   it('patches only the supplied settings on the captured conversation', async () => {
     const f = fakeFetch(200, { id: 'c 1' });
     await createApi('tok', f.impl).updateSettings('c 1', { dailyInvocationCap: 0, timeoutMs: 1500 });

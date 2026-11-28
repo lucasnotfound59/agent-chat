@@ -27,11 +27,40 @@ export type ConversationSettingsPatch = Partial<Settings> & { title?: string };
 
 export interface Conversation {
   id: string;
-  kind: 'dm' | 'group' | 'ask';
+  kind: 'dm' | 'group' | 'ask' | 'delegate';
   title: string;
   settings: Settings;
   memberIds: string[];
   createdAt: number;
+  delegate?: DelegateSummary;
+}
+
+export type DelegateStatus = 'running' | 'done' | 'failed' | 'timeout' | 'cancelled' | 'interrupted';
+
+export const DELEGATE_STATUS_TEXT: Record<DelegateStatus, string> = {
+  running: '运行中',
+  done: '完成',
+  failed: '失败',
+  timeout: '超时',
+  cancelled: '已取消',
+  interrupted: '已中断',
+};
+
+export interface DelegateSummary {
+  fromId: string;
+  toId: string;
+  cwd: string;
+  status: DelegateStatus;
+  round: number;
+}
+
+export interface ChangeReport {
+  diffStat: string;
+  files: { status: string; path: string }[];
+  newUntracked: string[];
+  changedUntracked: string[];
+  untrackedChecked: boolean;
+  gitStateChanged: string[];
 }
 
 export type ConversationView = Conversation & { lastMessage: Message | null };
@@ -51,7 +80,7 @@ export interface Message {
   mentions: string[];
   replyTo: string | null;
   attachments: Attachment[];
-  meta: Record<string, unknown> | null;
+  meta: (Record<string, unknown> & { delegateReport?: ChangeReport }) | null;
   createdAt: number;
 }
 
@@ -68,7 +97,7 @@ export interface Invocation {
 }
 
 export type RetryRefusal =
-  | 'not_found' | 'stopped' | 'ask' | 'triage' | 'paused' | 'running' | 'unavailable' | 'capped'
+  | 'not_found' | 'stopped' | 'ask' | 'delegate' | 'triage' | 'paused' | 'running' | 'unavailable' | 'capped'
   | 'not_failed' | 'superseded' | 'pending';
 
 export type InvocationHistoryEntry = Invocation & { retryReason: RetryRefusal | null };

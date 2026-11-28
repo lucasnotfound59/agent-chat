@@ -29,7 +29,7 @@ export const initialState: ChatState = {
 };
 
 export type Action =
-  | { type: 'state'; state: StateResponse }
+  | { type: 'state'; state: StateResponse; updatedDelegates?: ReadonlySet<string> }
   | { type: 'messages'; conversationId: string; messages: Message[]; older: boolean }
   | { type: 'event'; event: HubEvent }
   | { type: 'connection'; connection: Connection };
@@ -51,6 +51,16 @@ export function reduce(s: ChatState, a: Action): ChatState {
         lastMessage[c.id] = c.lastMessage ? newer(prev, c.lastMessage) : prev;
       }
       const conversations = a.state.conversations.map(({ lastMessage: _drop, ...c }) => c);
+      const liveDelegates = s.conversations.filter((c) => c.kind === 'delegate' && a.updatedDelegates?.has(c.id));
+      for (const c of liveDelegates) {
+        const at = conversations.findIndex((fresh) => fresh.id === c.id);
+        if (at === -1) {
+          conversations.push(c);
+          lastMessage[c.id] = s.lastMessage[c.id] ?? null;
+        } else {
+          conversations[at] = c;
+        }
+      }
       return { ...s, me: a.state.me, members: a.state.members, conversations, lastMessage, stopped: a.state.stopped, typing: {} };
     }
     case 'messages': {
@@ -104,10 +114,10 @@ function applyEvent(s: ChatState, e: HubEvent): ChatState {
 
 const activity = (s: ChatState, c: Conversation) => s.lastMessage[c.id]?.createdAt ?? c.createdAt;
 
-export function sidebarGroups(s: ChatState): { groups: Conversation[]; dms: Conversation[]; asks: Conversation[] } {
+export function sidebarGroups(s: ChatState): { groups: Conversation[]; dms: Conversation[]; asks: Conversation[]; delegates: Conversation[] } {
   const of = (kind: Conversation['kind']) => s.conversations.filter((c) => c.kind === kind);
   const recent = (list: Conversation[]) => [...list].sort((x, y) => activity(s, y) - activity(s, x));
-  return { groups: recent(of('group')), dms: of('dm'), asks: recent(of('ask')) };
+  return { groups: recent(of('group')), dms: of('dm'), asks: recent(of('ask')), delegates: recent(of('delegate')) };
 }
 
 export function dmAgent(s: ChatState, c: Conversation): MemberView | undefined {

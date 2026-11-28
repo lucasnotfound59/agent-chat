@@ -64,6 +64,8 @@ function Chat({ token }: { token: string }) {
           onStop={() => void chat.stop()}
           onResume={() => void chat.resume()}
           onSettings={() => setSettingsConversation(conv)}
+          onCancelDelegation={conv?.kind === 'delegate' ? () => void chat.cancelDelegation(conv.id) : undefined}
+          cancelDelegationPending={chat.cancelDelegationStatus?.loading}
           onHistory={() => {
             if (conv) setHistory({ conversation: conv, load: (signal) => chat.loadInvocations(conv.id, signal) });
           }}
@@ -88,6 +90,13 @@ function Chat({ token }: { token: string }) {
               label={chat.pauseStatus?.target === false ? '恢复本群' : '暂停本群'}
               onRetry={() => void chat.retryPause()}
             />
+            {conv.delegate?.status === 'running' && (
+              <OperationFeedback
+                status={chat.cancelDelegationStatus}
+                label="取消委托"
+                onRetry={() => void chat.cancelDelegation(conv.id)}
+              />
+            )}
             <MessageList
               key={`messages-${conv.id}`}
               messages={state.messages[conv.id] ?? []}
@@ -97,16 +106,20 @@ function Chat({ token }: { token: string }) {
               hasMore={state.hasMore[conv.id] ?? false}
               onLoadOlder={chat.loadOlder}
             />
-            <Composer
-              key={`composer-${conv.id}`}
-              candidates={candidates}
-              value={draft?.text ?? ''}
-              sending={draft?.sending ?? false}
-              error={draft?.error ?? null}
-              onChange={(text) => drafts.change(conv.id, text)}
-              onSend={() => drafts.send(conv.id)}
-              placeholder={conv.kind === 'ask' ? '在这里插话，被问的 agent 会回答' : '发消息，@ 提到成员'}
-            />
+            {conv.kind === 'delegate' ? (
+              <div className="delegate-composer-note">这个委托由发起它的 agent 驱动，这里只能查看和取消。</div>
+            ) : (
+              <Composer
+                key={`composer-${conv.id}`}
+                candidates={candidates}
+                value={draft?.text ?? ''}
+                sending={draft?.sending ?? false}
+                error={draft?.error ?? null}
+                onChange={(text) => drafts.change(conv.id, text)}
+                onSend={() => drafts.send(conv.id)}
+                placeholder={conv.kind === 'ask' ? '在这里插话，被问的 agent 会回答' : '发消息，@ 提到成员'}
+              />
+            )}
           </>
         ) : (
           <div className="empty">选择左侧的会话开始聊天</div>

@@ -1,8 +1,10 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { TOKEN_KEY } from './token';
-import type { InvocationHistoryResponse } from './types';
+import type { Conversation, InvocationHistoryResponse, Message } from './types';
 
 afterEach(() => window.localStorage.removeItem(TOKEN_KEY));
 
@@ -90,6 +92,10 @@ describe('conversation controls and drafts', () => {
     startedAt: 1000, endedAt: 2000, outcome: 'error' as const, retryReason: null,
   };
   const history: InvocationHistoryResponse = { items: [invocation], dailyUsed: 1, dailyCap: 5 };
+  const delegation = {
+    ...group, id: 'c-delegate', kind: 'delegate', title: '委托：Update the tests', memberIds: ['a0', 'a1'],
+    delegate: { fromId: 'a0', toId: 'a1', cwd: join(tmpdir(), 'repo'), status: 'running', round: 1 },
+  } satisfies Conversation;
 
   async function boot() {
     const view = render(<App />);
@@ -119,6 +125,71 @@ describe('conversation controls and drafts', () => {
     window.localStorage.setItem(TOKEN_KEY, 'tok');
   });
   afterEach(() => vi.unstubAllGlobals());
+
+  async function openDelegation(messages: Message[] = []) {
+    await boot();
+    act(() => {
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'conversation', conversation: delegation }) });
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(json(messages));
+    const item = within(screen.getByRole('region', { name: '委托' })).getByRole('button', { name: /Update the tests/ });
+    await act(async () => { fireEvent.click(item); });
+    return item;
+  }
+
+  it('shows the delegation note and an accessible change report with a Git warning', async () => {
+    const stat = ' notes.txt | 1 +';
+    await openDelegation([{
+      ...msg(delegation.id, '变更报告'), kind: 'system', senderId: null,
+      meta: {
+        delegateReport: {
+          files: [{ status: 'M', path: 'notes.txt' }], diffStat: stat, newUntracked: ['new.txt'],
+          changedUntracked: ['existing.txt'], untrackedChecked: true, gitStateChanged: ['Branch changed.'],
+        },
+      },
+    }]);
+    expect(screen.getByText('这个委托由发起它的 agent 驱动，这里只能查看和取消。')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: '消息' })).toBeNull();
+    for (const path of ['notes.txt', 'new.txt', 'existing.txt']) expect(screen.getByText(path)).toBeTruthy();
+    expect(screen.getByText(stat.trim()).closest('pre')?.textContent).toBe(stat);
+    const warning = screen.getByRole('alert');
+    expect(warning.textContent).toContain('Branch changed.');
+    expect(warning.classList.contains('delegate-warning')).toBe(true);
+  });
+
+  it('surfaces cancellation errors and updates the running badge from a websocket event', async () => {
+    const item = await openDelegation();
+    expect(within(item).getByText('运行中')).toBeTruthy();
+    vi.mocked(fetch).mockResolvedValueOnce(json({ error: '暂时无法取消' }, 503));
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('暂时无法取消');
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith('/api/delegate/c-delegate/cancel', expect.objectContaining({ method: 'POST', body: '{}' }));
+
+    vi.mocked(fetch).mockResolvedValueOnce(json({ status: 'cancelled' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试取消委托' })); });
+    act(() => {
+      const conversation = { ...delegation, delegate: { ...delegation.delegate, status: 'cancelled' } };
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'conversation', conversation }) });
+    });
+    expect(within(item).getByText('已取消')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
+  });
+
+  it.each([false, true])('preserves live delegation updates across a stale state response (%s)', async (alreadyListed) => {
+    const pending = deferredResponse();
+    vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+    await boot();
+    act(() => {
+      const conversation = { ...delegation, delegate: { ...delegation.delegate, status: 'done' } };
+      FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'conversation', conversation }) });
+    });
+    const section = within(screen.getByRole('region', { name: '委托' }));
+    expect(section.getByText('完成')).toBeTruthy();
+    const conversations = alreadyListed ? [dm, { ...delegation, lastMessage: null }] : [dm];
+    await act(async () => { pending.resolve(json({ me, members: [me, agent], conversations, stopped: false })); });
+    expect(section.getByText('完成')).toBeTruthy();
+    expect(section.queryByText('运行中')).toBeNull();
+  });
 
   it('replaces the message list instead of leaving the previous conversation behind', async () => {
     const { container } = render(<App />);

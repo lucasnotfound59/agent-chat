@@ -14,6 +14,7 @@ const refusalLabels: Record<RetryRefusal, string> = {
   not_found: '调用或成员已不存在。',
   stopped: '已全局停止，请先恢复运行。',
   ask: '提问会话不能从这里重试，请重新发起提问。',
+  delegate: '委托不能从这里重试。',
   triage: '分流判断不能单独重试。',
   paused: '会话已暂停，请先恢复会话。',
   running: '会话正在调用 agent，请稍候。',
@@ -25,7 +26,7 @@ const refusalLabels: Record<RetryRefusal, string> = {
 };
 
 const reasonLabels: Record<string, string> = {
-  round: '会话回复', retry: '手动重试', triage: '分流判断（triage）', ask: '向 agent 提问',
+  round: '会话回复', retry: '手动重试', triage: '分流判断（triage）', ask: '向 agent 提问', delegate: '委托',
 };
 
 function outcomeLabel(entry: InvocationHistoryEntry): string {

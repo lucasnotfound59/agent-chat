@@ -44,6 +44,9 @@ export function createApi(token: string, fetchImpl: typeof fetch = (...a) => fet
       call<Message[]>('GET', `${conv(id)}/messages?limit=50${beforeSeq !== undefined ? `&beforeSeq=${beforeSeq}` : ''}`),
     invocations: (id: string, signal?: AbortSignal) => call<InvocationHistoryResponse>('GET', `${conv(id)}/invocations`, undefined, signal),
     retryInvocation: (id: string) => call<RetryResult>('POST', `/api/invocations/${encodeURIComponent(id)}/retry`),
+    async cancelDelegation(id: string): Promise<void> {
+      await call('POST', `/api/delegate/${encodeURIComponent(id)}/cancel`, {});
+    },
     send: (id: string, body: string) => call<Message>('POST', `${conv(id)}/messages`, { body }),
     createGroup: (title: string, memberIds: string[]) => call<Conversation>('POST', '/api/conversations', { title, memberIds }),
     updateSettings: (id: string, patch: ConversationSettingsPatch) => call<Conversation>('PATCH', `${conv(id)}/settings`, patch),

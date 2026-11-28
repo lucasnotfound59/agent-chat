@@ -101,6 +101,19 @@ describe('selectors', () => {
     expect(g.asks.map((c) => c.id)).toEqual(['ask1']);
   });
 
+  it('groups delegations separately and sorts them by latest activity', () => {
+    let s = loaded();
+    s = reduce(s, { type: 'event', event: { type: 'conversation', conversation: conv('d1', 'delegate', 4) } });
+    s = reduce(s, { type: 'event', event: { type: 'conversation', conversation: conv('d2', 'delegate', 5) } });
+    expect(sidebarGroups(s).delegates?.map((c) => c.id)).toEqual(['d2', 'd1']);
+    s = reduce(s, { type: 'event', event: { type: 'message', message: msg('update', 'd1', 10) } });
+    const groups = sidebarGroups(s);
+    expect(groups.delegates.map((c) => c.id)).toEqual(['d1', 'd2']);
+    expect(groups.groups.map((c) => c.id)).toEqual(['g1']);
+    expect(groups.dms.map((c) => c.id)).toEqual(['dm1']);
+    expect(groups.asks.map((c) => c.id)).toEqual(['ask1']);
+  });
+
   it('finds the agent of a private chat', () => {
     const s = loaded();
     expect(dmAgent(s, s.conversations[0])?.name).toBe('Alpha');
