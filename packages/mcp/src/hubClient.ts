@@ -10,9 +10,40 @@ export interface HubMember {
   reason?: string;
 }
 
+interface DelegateStartInput {
+  to?: string;
+  cwd: string;
+  task: string;
+}
+
+export interface DelegateViewWire {
+  id: string;
+  from: string;
+  to: string;
+  cwd: string;
+  status: 'running' | 'done' | 'failed' | 'timeout' | 'cancelled' | 'interrupted';
+  round: number;
+  startedAt: number;
+  endedAt: number | null;
+  summary: string | null;
+  report: {
+    diffStat: string;
+    files: { status: string; path: string }[];
+    newUntracked: string[];
+    changedUntracked: string[];
+    untrackedChecked: boolean;
+    gitStateChanged: string[];
+  } | null;
+  error: string | null;
+}
+
 export interface HubClient {
   listMembers(signal?: AbortSignal): Promise<HubMember[]>;
-  ask(to: string, question: string, signal?: AbortSignal): Promise<string>;
+  ask(as: string, to: string, question: string, signal?: AbortSignal): Promise<string>;
+  delegateStart(as: string, input: DelegateStartInput, signal?: AbortSignal): Promise<DelegateViewWire>;
+  delegateStatus(id: string, waitSeconds: number, signal?: AbortSignal): Promise<DelegateViewWire>;
+  delegateReply(as: string, id: string, message: string, signal?: AbortSignal): Promise<DelegateViewWire>;
+  delegateCancel(as: string, id: string, signal?: AbortSignal): Promise<DelegateViewWire>;
 }
 
 export class HubUnreachableError extends Error {}
@@ -28,8 +59,10 @@ const RESPONSE_LOST_MESSAGE =
 
 const ASK_TIMEOUT_MS = 600000;
 const LIST_TIMEOUT_MS = 30000;
+const DELEGATE_TIMEOUT_MS = 45_000;
 const ASK_TIMEOUT_MESSAGE = 'The hub did not answer within 10 minutes.';
 const LIST_TIMEOUT_MESSAGE = 'The hub did not answer within 30 seconds.';
+const DELEGATE_TIMEOUT_MESSAGE = 'The hub did not answer within 45 seconds.';
 
 /**
  * fetch-shaped transport on node:http. Node's built-in fetch gives up waiting for response headers after
@@ -111,15 +144,16 @@ export function resolveBaseUrl(portEnv: string | undefined): string {
 
 export function createHubClient(opts: {
   baseUrl: string;
-  as: string;
   getToken: () => string | null;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   listTimeoutMs?: number;
+  delegateTimeoutMs?: number;
 }): HubClient {
   assertLoopbackBaseUrl(opts.baseUrl);
   const timeoutMs = opts.timeoutMs ?? ASK_TIMEOUT_MS;
   const listTimeoutMs = opts.listTimeoutMs ?? LIST_TIMEOUT_MS;
+  const delegateTimeoutMs = opts.delegateTimeoutMs ?? DELEGATE_TIMEOUT_MS;
   const doFetch = opts.fetchImpl ?? httpFetch;
 
   async function call(path: string, init: RequestInit, timeoutMessage: string): Promise<unknown> {
@@ -164,6 +198,24 @@ export function createHubClient(opts: {
     return body;
   }
 
+  async function delegateCall(path: string, signal?: AbortSignal, payload?: object): Promise<DelegateViewWire> {
+    const timeout = AbortSignal.timeout(delegateTimeoutMs);
+    const merged = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const init = payload === undefined
+      ? { method: 'GET', signal: merged }
+      : {
+          method: 'POST', signal: merged,
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        };
+    const view = await call(path, init, DELEGATE_TIMEOUT_MESSAGE) as DelegateViewWire | null;
+    if (typeof view?.id !== 'string' || typeof view.status !== 'string' || typeof view.round !== 'number') {
+      throw new Error('The hub returned an unexpected delegation response.');
+    }
+    return view;
+  }
+
+  const delegatePath = (id: string) => `/api/delegate/${encodeURIComponent(id)}`;
+
   return {
     async listMembers(signal) {
       const timeout = AbortSignal.timeout(listTimeoutMs);
@@ -172,7 +224,7 @@ export function createHubClient(opts: {
       if (!Array.isArray(body)) throw new Error('The hub returned an unexpected members response.');
       return body as HubMember[];
     },
-    async ask(to, question, signal) {
+    async ask(as, to, question, signal) {
       const timeout = AbortSignal.timeout(timeoutMs);
       const merged = signal ? AbortSignal.any([signal, timeout]) : timeout;
       const body = (await call(
@@ -180,13 +232,25 @@ export function createHubClient(opts: {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ as: opts.as, to, question }),
+          body: JSON.stringify({ as, to, question }),
           signal: merged,
         },
         ASK_TIMEOUT_MESSAGE,
       )) as { reply?: unknown } | null;
       if (typeof body?.reply !== 'string') throw new Error('the hub returned no reply');
       return body.reply;
+    },
+    delegateStart(as, { to, cwd, task }, signal) {
+      return delegateCall('/api/delegate', signal, { as, to, cwd, task });
+    },
+    delegateStatus(id, waitSeconds, signal) {
+      return delegateCall(`${delegatePath(id)}?wait=${waitSeconds}`, signal);
+    },
+    delegateReply(as, id, message, signal) {
+      return delegateCall(`${delegatePath(id)}/reply`, signal, { as, message });
+    },
+    delegateCancel(as, id, signal) {
+      return delegateCall(`${delegatePath(id)}/cancel`, signal, { as });
     },
   };
 }

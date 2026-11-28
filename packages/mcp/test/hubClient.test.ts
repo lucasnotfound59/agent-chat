@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
 import { HubResponseError, createHubClient, HubUnreachableError, readTokenFromKeychain, resolveBaseUrl } from '../src/hubClient';
 
 function fakeFetch(res: { status: number; body: unknown } | Error) {
@@ -13,11 +14,69 @@ function fakeFetch(res: { status: number; body: unknown } | Error) {
 
 const base = 'http://127.0.0.1:4317';
 
+describe('delegate requests', () => {
+  const cwd = tmpdir();
+  const id = 'round id';
+  const view = {
+    id, from: 'Caller', to: 'Worker', cwd, status: 'running', round: 1,
+    startedAt: 1, endedAt: null, summary: null, report: null, error: null,
+  };
+
+  it('uses the four delegate routes with authorization and an individual 45 second deadline', async () => {
+    const f = fakeFetch({ status: 200, body: view });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      expect(await c.delegateStart('caller', { to: 'Worker', cwd, task: 'Do work' })).toEqual(view);
+      expect(await c.delegateStatus(id, 25)).toEqual(view);
+      expect(await c.delegateReply('caller', id, 'Continue')).toEqual(view);
+      expect(await c.delegateCancel('caller', id)).toEqual(view);
+      expect(timeout.mock.calls).toEqual([[45_000], [45_000], [45_000], [45_000]]);
+    } finally {
+      timeout.mockRestore();
+    }
+    expect(f.calls.map(({ url, init }) => ({
+      url: url.slice(base.length),
+      method: init.method,
+      authorization: new Headers(init.headers).get('authorization'),
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
+    }))).toEqual([
+      { url: '/api/delegate', method: 'POST', authorization: 'Bearer tok', body: { as: 'caller', to: 'Worker', cwd, task: 'Do work' } },
+      { url: '/api/delegate/round%20id?wait=25', method: 'GET', authorization: 'Bearer tok', body: undefined },
+      { url: '/api/delegate/round%20id/reply', method: 'POST', authorization: 'Bearer tok', body: { as: 'caller', message: 'Continue' } },
+      { url: '/api/delegate/round%20id/cancel', method: 'POST', authorization: 'Bearer tok', body: { as: 'caller' } },
+    ]);
+  });
+
+  it('passes through a Chinese hub rejection as a HubResponseError', async () => {
+    const f = fakeFetch({ status: 409, body: { error: '此委托仍在运行', code: 'busy' } });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const error = await c.delegateReply('caller', id, 'Continue').catch((err) => err);
+    expect(error).toBeInstanceOf(HubResponseError);
+    expect(error.message).toBe('此委托仍在运行');
+  });
+
+  it('uses its own timeout and honors caller cancellation', async () => {
+    const fetchImpl: typeof fetch = (_url, init) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error('missing signal');
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl, delegateTimeoutMs: 20 });
+    await expect(c.delegateStatus(id, 40)).rejects.toThrow('The hub did not answer within 45 seconds.');
+
+    const ctl = new AbortController();
+    const pending = c.delegateCancel('caller', id, ctl.signal);
+    ctl.abort(new Error('caller cancelled'));
+    await expect(pending).rejects.toThrow('caller cancelled');
+  });
+});
+
 describe('createHubClient', () => {
   it('ask posts as/to/question with the bearer token and returns the reply', async () => {
     const f = fakeFetch({ status: 200, body: { reply: 'hello', conversationId: 'c1' } });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
-    expect(await c.ask('claude', 'why?')).toBe('hello');
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    expect(await c.ask('codex', 'claude', 'why?')).toBe('hello');
     expect(f.calls).toHaveLength(1);
     expect(f.calls[0].url).toBe(`${base}/api/ask`);
     expect(f.calls[0].init.method).toBe('POST');
@@ -30,9 +89,9 @@ describe('createHubClient', () => {
 
   it('merges the caller signal with the timeout', async () => {
     const f = fakeFetch({ status: 200, body: { reply: 'x' } });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
     const ctl = new AbortController();
-    await c.ask('claude', 'q', ctl.signal);
+    await c.ask('codex', 'claude', 'q', ctl.signal);
     const s = f.calls[0].init.signal as AbortSignal;
     expect(s.aborted).toBe(false);
     ctl.abort();
@@ -42,7 +101,7 @@ describe('createHubClient', () => {
   it('listMembers does a GET with the token', async () => {
     const members = [{ name: 'claude', adapter: 'claude', kind: 'agent', bio: 'b', available: true, reason: null }];
     const f = fakeFetch({ status: 200, body: members });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
     expect(await c.listMembers()).toEqual(members);
     expect(f.calls[0].url).toBe(`${base}/api/members`);
     expect(f.calls[0].init.method ?? 'GET').toBe('GET');
@@ -51,8 +110,8 @@ describe('createHubClient', () => {
 
   it('a non-2xx response throws a HubResponseError carrying the hub error text', async () => {
     const f = fakeFetch({ status: 404, body: { error: 'no such member: zed', code: 'unknown_member' } });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
-    const err = await c.ask('zed', 'q').catch((e) => e);
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const err = await c.ask('codex', 'zed', 'q').catch((e) => e);
     expect(err).toBeInstanceOf(HubResponseError);
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('no such member: zed');
@@ -60,8 +119,8 @@ describe('createHubClient', () => {
 
   it('a 401 says the token was rejected and what to do, instead of the bare word "unauthorized"', async () => {
     const f = fakeFetch({ status: 401, body: { error: 'unauthorized' } });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'stale', fetchImpl: f.fetchImpl });
-    for (const call of [() => c.ask('zed', 'q'), () => c.listMembers()]) {
+    const c = createHubClient({ baseUrl: base, getToken: () => 'stale', fetchImpl: f.fetchImpl });
+    for (const call of [() => c.ask('codex', 'zed', 'q'), () => c.listMembers()]) {
       const err = await call().catch((e) => e);
       expect(err).not.toBeInstanceOf(HubUnreachableError);
       expect(err.message).toMatch(/rejected the access token \(HTTP 401\)/);
@@ -71,15 +130,15 @@ describe('createHubClient', () => {
 
   it('a network error throws HubUnreachableError', async () => {
     const f = fakeFetch(new TypeError('fetch failed'));
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
-    await expect(c.ask('claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    await expect(c.ask('codex', 'claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
     await expect(c.listMembers()).rejects.toBeInstanceOf(HubUnreachableError);
   });
 
   it('a missing token throws HubUnreachableError without calling the hub', async () => {
     const f = fakeFetch({ status: 200, body: {} });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => null, fetchImpl: f.fetchImpl });
-    await expect(c.ask('claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
+    const c = createHubClient({ baseUrl: base, getToken: () => null, fetchImpl: f.fetchImpl });
+    await expect(c.ask('codex', 'claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
     await expect(c.listMembers()).rejects.toBeInstanceOf(HubUnreachableError);
     expect(f.calls).toHaveLength(0);
   });
@@ -88,10 +147,10 @@ describe('createHubClient', () => {
 describe('createHubClient redirects', () => {
   it('sends every request with redirect: error', async () => {
     const f = fakeFetch({ status: 200, body: [] });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
     await c.listMembers();
     const g = fakeFetch({ status: 200, body: { reply: 'r' } });
-    await createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: g.fetchImpl }).ask('claude', 'q');
+    await createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: g.fetchImpl }).ask('codex', 'claude', 'q');
     expect(f.calls[0].init.redirect).toBe('error');
     expect(g.calls[0].init.redirect).toBe('error');
   });
@@ -105,8 +164,8 @@ describe('createHubClient redirects', () => {
     });
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
     const port = (srv.address() as { port: number }).port;
-    const c = createHubClient({ baseUrl: `http://127.0.0.1:${port}`, as: 'codex', getToken: () => 'tok' });
-    const err = await c.ask('claude', 'q').catch((e) => e);
+    const c = createHubClient({ baseUrl: `http://127.0.0.1:${port}`, getToken: () => 'tok' });
+    const err = await c.ask('codex', 'claude', 'q').catch((e) => e);
     await new Promise((r) => srv.close(r));
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('The hub answered with a redirect, which is not allowed.');
@@ -147,7 +206,7 @@ describe('resolveBaseUrl', () => {
 });
 
 describe('createHubClient baseUrl guard', () => {
-  const mk = (baseUrl: string) => () => createHubClient({ baseUrl, as: 'codex', getToken: () => 't' });
+  const mk = (baseUrl: string) => () => createHubClient({ baseUrl, getToken: () => 't' });
   it('accepts loopback hosts', () => {
     for (const u of ['http://127.0.0.1:4317', 'http://localhost:4317', 'http://[::1]:4317']) expect(mk(u)).not.toThrow();
   });
@@ -160,7 +219,7 @@ describe('createHubClient baseUrl guard', () => {
 describe('createHubClient edge cases', () => {
   it('a members body that is not an array is an unexpected-response error', async () => {
     const f = fakeFetch({ status: 200, body: { nope: 1 } });
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
     await expect(c.listMembers()).rejects.toThrow('The hub returned an unexpected members response.');
   });
 
@@ -177,17 +236,17 @@ describe('createHubClient edge cases', () => {
 
   it('a timeout is reported as a plain sentence, not as hub-not-running', async () => {
     const h = hangingFetch();
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: h.fetchImpl, timeoutMs: 20 });
-    const err = await c.ask('claude', 'q').catch((e) => e);
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: h.fetchImpl, timeoutMs: 20 });
+    const err = await c.ask('codex', 'claude', 'q').catch((e) => e);
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('The hub did not answer within 10 minutes.');
   });
 
   it('a caller cancellation aborts the fetch and is not hub-not-running', async () => {
     const h = hangingFetch();
-    const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: h.fetchImpl });
+    const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: h.fetchImpl });
     const ctl = new AbortController();
-    const p = c.ask('claude', 'q', ctl.signal).catch((e) => e);
+    const p = c.ask('codex', 'claude', 'q', ctl.signal).catch((e) => e);
     ctl.abort();
     const err = await p;
     expect(h.seen[0].aborted).toBe(true);
@@ -203,8 +262,8 @@ describe('createHubClient timeouts and transport', () => {
       const e = new TypeError('fetch failed');
       (e as { cause?: unknown }).cause = Object.assign(new Error('timeout'), { code });
       const f = fakeFetch(e);
-      const c = createHubClient({ baseUrl: base, as: 'codex', getToken: () => 'tok', fetchImpl: f.fetchImpl });
-      const err = await c.ask('claude', 'q').catch((x) => x);
+      const c = createHubClient({ baseUrl: base, getToken: () => 'tok', fetchImpl: f.fetchImpl });
+      const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
       expect(err).not.toBeInstanceOf(HubUnreachableError);
       expect(err.message).toBe(timeoutSentence);
     }
@@ -225,8 +284,8 @@ describe('createHubClient timeouts and transport', () => {
     const s = await withServer(() => {
       /* never answers */
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok', timeoutMs: 100 });
-    const err = await c.ask('claude', 'q').catch((x) => x);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok', timeoutMs: 100 });
+    const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
     await s.close();
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe(timeoutSentence);
@@ -245,8 +304,8 @@ describe('createHubClient timeouts and transport', () => {
         }, 400);
       });
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok', timeoutMs: 5000 });
-    expect(await c.ask('claude', 'why?')).toBe('slow answer ✓');
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok', timeoutMs: 5000 });
+    expect(await c.ask('codex', 'claude', 'why?')).toBe('slow answer ✓');
     await s.close();
     expect(seen.auth).toBe('Bearer tok');
     expect(seen.ctype).toBe('application/json');
@@ -259,8 +318,8 @@ describe('createHubClient timeouts and transport', () => {
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ error: 'claude timed out' }));
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    const err = await c.ask('claude', 'q').catch((x) => x);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
     await s.close();
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('claude timed out');
@@ -280,8 +339,8 @@ describe('createHubClient timeouts and transport', () => {
         setTimeout(() => res.end(bytes.subarray(cut)), 50);
       });
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    expect(await c.ask('DSH', '为什么？')).toBe('回答：用 SIGTERM');
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    expect(await c.ask('codex', 'DSH', '为什么？')).toBe('回答：用 SIGTERM');
     await s.close();
     expect(JSON.parse(got).question).toBe('为什么？');
   });
@@ -292,8 +351,8 @@ describe('createHubClient timeouts and transport', () => {
       res.setHeader('content-type', 'text/html');
       res.end('<html>Internal Server Error</html>');
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    const err = await c.ask('claude', 'q').catch((x) => x);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
     await s.close();
     expect(err).toBeInstanceOf(HubResponseError);
     expect(err.message).toBe('hub returned HTTP 500');
@@ -301,8 +360,8 @@ describe('createHubClient timeouts and transport', () => {
 
   it('the default transport treats a 200 with a non-JSON body as no reply', async () => {
     const s = await withServer((_q, res) => res.end('ok'));
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    const err = await c.ask('claude', 'q').catch((x) => x);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
     await s.close();
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('the hub returned no reply');
@@ -318,8 +377,8 @@ describe('createHubClient timeouts and transport', () => {
         setTimeout(() => res.socket?.destroy(), 30);
       });
     });
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    const err = await c.ask('claude', 'q').catch((x) => x);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    const err = await c.ask('codex', 'claude', 'q').catch((x) => x);
     await s.close();
     // it was running a moment ago, so "start the hub" would be the wrong advice
     expect(err).not.toBeInstanceOf(HubUnreachableError);
@@ -331,9 +390,9 @@ describe('createHubClient timeouts and transport', () => {
   it('the default transport aborts the request when the caller cancels', async () => {
     let closed = false;
     const s = await withServer((q) => q.socket.on('close', () => (closed = true)));
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
     const ctl = new AbortController();
-    const p = c.ask('claude', 'q', ctl.signal).catch((x) => x);
+    const p = c.ask('codex', 'claude', 'q', ctl.signal).catch((x) => x);
     await new Promise((r) => setTimeout(r, 100));
     ctl.abort();
     const err = await p;
@@ -346,18 +405,18 @@ describe('createHubClient timeouts and transport', () => {
   it('the default transport reports a refused connection as hub-not-running', async () => {
     const s = await withServer(() => {});
     await s.close();
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
-    await expect(c.ask('claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
+    await expect(c.ask('codex', 'claude', 'q')).rejects.toBeInstanceOf(HubUnreachableError);
   });
 
   it('listMembers times out after its own limit with a one-sentence error, and honours cancellation', async () => {
     const s = await withServer(() => {});
-    const c = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok', listTimeoutMs: 100 });
+    const c = createHubClient({ baseUrl: s.url, getToken: () => 'tok', listTimeoutMs: 100 });
     const err = await c.listMembers().catch((x) => x);
     expect(err).not.toBeInstanceOf(HubUnreachableError);
     expect(err.message).toBe('The hub did not answer within 30 seconds.');
 
-    const c2 = createHubClient({ baseUrl: s.url, as: 'codex', getToken: () => 'tok' });
+    const c2 = createHubClient({ baseUrl: s.url, getToken: () => 'tok' });
     const ctl = new AbortController();
     const p = c2.listMembers(ctl.signal).catch((x) => x);
     ctl.abort();

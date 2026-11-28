@@ -1,5 +1,6 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createHubClient, resolveBaseUrl } from './hubClient';
+import { resolveCaller } from './identify';
 import { buildMcpServer } from './server';
 
 // stdout carries the MCP protocol; every diagnostic goes to stderr.
@@ -9,13 +10,9 @@ function parseAs(argv: string[]): string | null {
   return v && !v.startsWith('--') ? v : null;
 }
 
-/** Starts the stdio MCP server. Exits 2 on a usage or AGENTCHAT_PORT error. `getToken` is the only source of the hub token. */
+/** Starts the stdio MCP server. Exits 2 on an AGENTCHAT_PORT error. `getToken` is the only source of the hub token. */
 export async function startMcp(argv: string[], env: NodeJS.ProcessEnv, getToken: () => string | null): Promise<void> {
-  const as = parseAs(argv);
-  if (!as) {
-    process.stderr.write('usage: main.ts --as <adapter-name>\n');
-    process.exit(2);
-  }
+  const { as, source } = resolveCaller({ argAs: parseAs(argv), envAs: env.AGENTCHAT_AS, clientName: undefined });
   let baseUrl: string;
   try {
     baseUrl = resolveBaseUrl(env.AGENTCHAT_PORT);
@@ -24,7 +21,11 @@ export async function startMcp(argv: string[], env: NodeJS.ProcessEnv, getToken:
     process.exit(2);
   }
   const invokedByHub = env.AGENTCHAT_INVOCATION === '1';
-  const server = buildMcpServer({ as, client: createHubClient({ baseUrl, as, getToken }), invokedByHub });
+  const server = buildMcpServer({
+    as,
+    asSource: source === 'arg' || source === 'env' ? source : null,
+    client: createHubClient({ baseUrl, getToken }),
+    invokedByHub,
+  });
   await server.connect(new StdioServerTransport());
-  process.stderr.write(`agent-chat mcp ready (as ${as}${invokedByHub ? ', no tools: invoked by hub' : ''})\n`);
 }
