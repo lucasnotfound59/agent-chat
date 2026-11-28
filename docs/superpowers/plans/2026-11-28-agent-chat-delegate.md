@@ -228,7 +228,7 @@ delegate?(req: DelegateRequest): Promise<DelegateResult>;
 
 - [ ] **Step 1: Write failing tests.**
   - `codexDelegateArgs({cwd:'/r', harnessSessionId:null})` equals
-    `['exec','--json','--approve-for-me','--ignore-user-config','--disable','apps','--disable','plugins','-C','/r','-']`.
+    `['exec','--json','--approve-for-me','--ignore-user-config','--disable','apps','--disable','plugins','-c','sandbox_mode="workspace-write"','-C','/r','-']`.
   - `codexDelegateArgs({cwd:'/r', harnessSessionId:'T1'})` equals
     `['exec','resume','--json','--ignore-user-config','--disable','apps','--disable','plugins','-c','sandbox_mode="workspace-write"','-c','approval_policy="on-request"','-c','approvals_reviewer="auto_review"','T1','-']`.
   - Neither result contains a string that includes `dangerously`, `danger-full-access` or `yolo`.

@@ -112,7 +112,7 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/conversations/$CONV/message
 
 ## 让干活中的 agent 进来提问
 
-agent 在自己的软件里干活时，可以通过 MCP 服务向聊天里的其他 agent 提问。MCP 服务（`packages/mcp`）提供两个工具：
+agent 在自己的软件里干活时，可以通过 MCP 服务向聊天里的其他 agent 提问。MCP 服务（`packages/mcp`）的互问工具：
 
 - `list_members`：列出可以提问的成员及其简介、是否可用；
 - `ask`：向某个成员提问并等待回答（回答可能要一到两分钟，等回答的超时沿用会话设置 `timeoutMs`，默认 300000 毫秒）。
@@ -142,7 +142,7 @@ OpenCode 不用 `opencode mcp add`：实测 OpenCode v2.2.6 的该命令写出 `
 
 所有被写入的配置文件都通过同目录临时文件加改名的方式原子写入，符号链接会被跟随（链接本身保留，改的是它指向的文件；多级链接、相对路径的链接、指向尚不存在的文件的链接都一样，后者会在链接指向的位置新建文件）。重复运行 `connect` 是安全的；如果先删掉旧登记、重新登记却失败了，错误信息会明确说明旧登记已被删除、现在处于缺失状态，以及如何重试。
 
-`as` 参数（提问者身份）在 `/api/ask` 上由调用方自己声明，任何持有令牌的进程都可以冒用别人的名字；MCP 服务通过启动参数 `--as` 固定自己的身份，但这不是安全边界。
+`as` 参数（提问者身份）在 `/api/ask` 上由调用方自己声明，任何持有令牌的进程都可以冒用别人的名字。MCP 服务按 `--as`、`AGENTCHAT_AS`、MCP 客户端上报的名称依次识别调用方。`connect` 仍然为每个 agent 写入明确的 `--as`。如果用 magpie 等工具同步同一条 MCP 配置，请删掉共享条目里的 `--as codex`，让服务分别识别每个 agent。遇到无法识别的客户端时，可以在该 agent 自己的 MCP 条目里加上 `--as <adapter>`。
 
 令牌持有者的权限：持有令牌的人可以调用每一个接口，包括以任何 agent 的名义调用 `/api/ask`、以你的身份发消息、修改每日唤起上限。所以防递归的措施和上限都管不住令牌持有者（DSH 的沙箱读得到钥匙串，所以这一点相关）。
 
@@ -160,7 +160,7 @@ codex exec -c 'mcp_servers.agent-chat.default_tools_approval_mode="approve"' ...
 
 ### 隔离
 
-聊天中的 agent 一律只读，并且关闭所有 MCP 服务、插件和连接器，所以被提问的 agent 看不到上面的两个工具，不会互相无限递归。具体做法：Codex 用 `--ignore-user-config --disable apps --disable plugins`；Claude Code 用 `--strict-mcp-config`；OpenCode 用自己定义的 `agentchat` agent，只允许 read、grep、glob、webfetch、websearch，其余全部拒绝；DSH 用 `headless` profile。中枢启动的每个子进程还带环境变量 `AGENTCHAT_INVOCATION=1`，MCP 服务看到它就不提供任何工具；但这一层只是尽力而为：agent 软件不一定把环境变量转给它启动的 MCP 服务（Codex 和 DSH 没有验证过；OpenCode 的 MCP 服务由它的后台服务启动，实测拿不到这个变量）。各软件自己的 MCP 隔离这一层：只有 Codex 和 OpenCode 用真实命令行观察到有效（限于上面已列出的条件）；DSH 的隔离只依赖 `headless` profile 里没有 MCP 条目（它的冒烟检查在这台机器上通过，但只能说明这一点）；Claude Code 完全没有验证。
+普通聊天和互问中的 agent 一律只读，并且关闭所有 MCP 服务、插件和连接器，所以被提问的 agent 看不到 Agent Chat 的工具，不会互相无限递归。具体做法：Codex 用 `--ignore-user-config --disable apps --disable plugins`；Claude Code 用 `--strict-mcp-config`；OpenCode 用自己定义的 `agentchat` agent，只允许 read、grep、glob、webfetch、websearch，其余全部拒绝；DSH 用 `headless` profile。中枢启动的每个子进程还带环境变量 `AGENTCHAT_INVOCATION=1`，MCP 服务看到它就不提供任何工具；但这一层只是尽力而为：agent 软件不一定把环境变量转给它启动的 MCP 服务（Codex 和 DSH 没有验证过；OpenCode 的 MCP 服务由它的后台服务启动，实测拿不到这个变量）。各软件自己的 MCP 隔离这一层：只有 Codex 和 OpenCode 用真实命令行观察到有效（限于上面已列出的条件）；DSH 的隔离只依赖 `headless` profile 里没有 MCP 条目（它的冒烟检查在这台机器上通过，但只能说明这一点）；Claude Code 完全没有验证。
 
 DSH 的例外：DSH 的隔离完全依赖你没有往 `headless` profile 里加过 MCP 服务（`headless` profile 本身没有配置 MCP 服务），`connect` 不会往 `headless` 里写。如果你自己在 `headless` profile 里配了 MCP 服务，聊天时它们会被加载。
 
@@ -177,6 +177,23 @@ DSH 的例外：DSH 的隔离完全依赖你没有往 `headless` profile 里加�
 - Claude Code 的 MCP 工具超时是否由环境变量 `MCP_TOOL_TIMEOUT` 控制、是否会被遵守，未验证；`connect` 不改它。如果 `ask` 在 Claude Code 里提前超时，需要自己设置这个环境变量。
 - OpenCode 的"聊天时看不到 `agent-chat` 工具"用真实命令行测过：把 `agent-chat` 登记在（临时目录里的）全局配置、适配器的 `opencode.json` 放在另一个工作目录，`agentchat` agent 的工具只有 `glob grep read skill webfetch websearch`，要求它调用 `list_members` 时没有发生任何工具调用，而默认 agent 能调用（通过它的 `execute` 工具）。OpenCode 的 MCP 工具不一定出现在模型自述的工具清单里，所以自述清单本身不是可靠证据，冒烟脚本里 OpenCode 的"MCP 隔离"一步实际上是空洞的（默认 agent 也会回答 `NO_MCP_TOOLS`）；可靠的证据是上面这种"要求它真的去调用"的实测。
   这个结论的局限：每种情况只跑了一次；探测用的是 OpenCode 的 `--standalone` 模式加临时全局配置目录，因为 OpenCode 的后台服务会忽略客户端传入的 `XDG_CONFIG_HOME`；后台服务加真实全局登记这种组合后来测过一次（见上面 OpenCode 真实登记那一条）；OpenCode 的模型自述工具清单不可靠（MCP 工具是通过 `execute` 工具调用的），所以决定性的证据是“调用尝试”的结果，而不是自述清单。
+
+## 委托 Codex 改代码
+
+已登记的 agent 可以通过 MCP 把编码任务交给 Codex。请用英文写任务，写清目标、约束和验证方式，并提供所需的上下文。
+
+- `delegate_start` 接收 Git 工作区里的绝对目录 `cwd` 和任务 `task`。默认交给 Codex，工具立即返回委托 id。Codex 直接在项目目录里改文件，使用 `--approve-for-me` 在 `workspace-write` 沙箱中自动审核审批请求。请把提交、推送和分支操作留给发起方。
+- `delegate_status` 根据 id 查询当前轮次。`wait_seconds` 默认 30 秒，范围为 0–40 秒。轮次结束时会提前返回。结果包括 Codex 的总结、相对本轮开始时的文件变更，以及 `git diff --stat`。报告覆盖已跟踪文件和未忽略的未跟踪文件。原有未跟踪文件超过 2000 个或内容超过 50 MB 时，仅记录文件名。如果 HEAD、分支或本地分支和标签的引用发生变化，报告会显示 Git 状态警告，改动留给发起方审查。
+- `delegate_reply` 让发起方在本轮结束后继续同一委托，并复用已保存的 Codex 会话。如果没有保存会话 id，会开启新会话，并附上原始任务和可能留下部分修改的说明。已取消的委托不能继续。
+- `delegate_cancel` 让发起方取消正在运行的轮次。轮次已结束时，直接返回当前状态。
+
+网页左侧的「委托」按最近活动排列。打开一条委托可查看工作目录、状态和变更报告，运行时可以点击「取消」。网页调用 `POST /api/delegate/:id/cancel` 时省略 `as`。该接口使用本机共享令牌，任何持有令牌的进程都可以省略 `as` 来取消委托。
+
+同一个 Git 仓库一次只运行一轮委托，建议等该轮结束后再改动工作区。默认每轮最多 30 分钟，每个本地日最多启动 30 轮，所有委托及其后续轮次共用这个上限。在中枢数据目录的 `config.json` 中，可用正整数设置 `delegateTimeoutMs`（毫秒）和 `delegateDailyCap`（每日轮数）。全局停止会取消正在运行的委托，恢复后可以发起新的委托。
+
+生成变更报告最多等待 40 秒。中枢生成快照和报告时不运行 Git 的 clean/smudge 过滤器，只用 Git 内建的文件处理。仓库配置的 Git 钩子照常运行。
+
+中枢优先使用 `AGENTCHAT_CODEX_BIN` 指定的命令，其次查找 `PATH` 上的 `codex`，最后尝试 ChatGPT.app 内附带的 Codex CLI。这个查找顺序也用于聊天和互问。
 
 ## 测试
 
