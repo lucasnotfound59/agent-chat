@@ -1,4 +1,4 @@
-import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test';
 
 const TOKEN = 'e2e-token';
 const auth = { authorization: `Bearer ${TOKEN}` };
@@ -83,6 +83,45 @@ test('an ask between agents shows up, and the human can join in', async ({ page,
   await expect(page.getByText('reply from Alpha: ask 问题-1', { exact: true })).toBeVisible();
   await send(page, '插话-1');
   await expect(page.getByText('reply from Alpha: 插话-1', { exact: true })).toBeVisible();
+});
+
+async function startDelegation(request: APIRequestContext, task: string) {
+  const repo = await request.get('/api/e2e/delegate-repo', { headers: auth });
+  expect(repo.ok()).toBe(true);
+  const { cwd } = await repo.json();
+  const response = await request.post('/api/delegate', { headers: auth, data: { as: 'fake-b', cwd, task } });
+  expect(response.ok()).toBe(true);
+  expect(await response.json()).toMatchObject({ id: expect.any(String), status: 'running' });
+}
+
+const delegation = (page: Page, task: string) =>
+  page.getByRole('region', { name: '委托', exact: true }).getByRole('button', { name: new RegExp(task) });
+
+test('delegation runs to done and shows its report', async ({ page, request }, testInfo) => {
+  await open(page);
+  await expect(conv(page, 'Alpha')).toBeVisible();
+  const task = `SLOW Write a file ${testInfo.repeatEachIndex}-${testInfo.retry}`;
+  await startDelegation(request, task);
+  const item = delegation(page, task);
+  await expect(item.getByText('运行中', { exact: true })).toBeVisible();
+  await expect(item.getByText('完成', { exact: true })).toBeVisible({ timeout: 10000 });
+  await item.click();
+  const chat = page.getByRole('main');
+  await expect(chat.getByText(task, { exact: true })).toBeVisible();
+  await expect(chat.getByText(`delegated: ${task}`, { exact: true })).toBeVisible();
+  await expect(chat.getByRole('region', { name: '变更报告' }).getByText('delegated.txt', { exact: true })).toBeVisible();
+});
+
+test('cancel a running delegation from the UI', async ({ page, request }, testInfo) => {
+  await open(page);
+  await expect(conv(page, 'Alpha')).toBeVisible();
+  const task = `SLOW Cancel this round ${testInfo.repeatEachIndex}-${testInfo.retry}`;
+  await startDelegation(request, task);
+  const item = delegation(page, task);
+  await expect(item.getByText('运行中', { exact: true })).toBeVisible();
+  await item.click();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(item.getByText('已取消', { exact: true })).toBeVisible();
 });
 
 test('after the connection drops, the page reconnects and catches up', async ({ page, request }) => {
